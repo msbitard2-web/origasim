@@ -291,6 +291,8 @@ SHIELD           = "Большой щит"
 ELF_BOW          = "Эльфийский лук"
 HELL_KATARS      = "Адские катары"
 ELF_SWORD        = "Эльфийский меч"
+BROAD_SWORD      = "Широкий меч"
+CHAIN_ARMOR      = "Кольчужный доспех"
 
 # --- сундуки/ключи (стэкаемые) ---
 GOLDEN_CHEST = "Золотой сундук"
@@ -366,6 +368,16 @@ EQUIP_CONFIG = {
          "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:16, 9:14},
          "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:20, 9:16},
     },
+
+     BROAD_SWORD: {
+         "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:33, 7:20, 8:16, 9:14},
+         "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:50, 7:25, 8:20, 9:16},
+    },
+
+     CHAIN_ARMOR: {
+         "normal":  {1:100, 2:50, 3:33, 4:33, 5:33, 6:25, 7:25, 8:20, 9:16},
+         "blessed": {1:100, 2:100, 3:50, 4:50, 5:50, 6:33, 7:33, 8:25, 9:20},
+     },
 
 
     # Легендарки
@@ -455,14 +467,15 @@ KEY_DROP_PCT   = float(os.getenv("KEY_DROP_PCT", "2.5"))
 CHEST_DROP_PCT = float(os.getenv("CHEST_DROP_PCT", "2.5"))
 
 CATEGORIES = {
-    "Оружия":   [HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER], 
-    "Доспехи":  [ARMOR],
-    "Снаряжение": [SHIELD],
-    "Плащи":    [WINGS],
-    "Шлемы":    [HELMET],
-    "Сапоги":   [BOOTS],
-    "Перчатки": [GLOVES],
+    "Оружия":      [HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER, BROAD_SWORD],
+    "Доспехи":     [ARMOR, CHAIN_ARMOR],
+    "Снаряжение":  [SHIELD],
+    "Плащи":       [WINGS],
+    "Шлемы":       [HELMET],
+    "Сапоги":      [BOOTS],
+    "Перчатки":    [GLOVES],
 }
+
 
 # --- слоты экипировки ---
 SLOT_WEAPON   = "weapon"
@@ -477,10 +490,8 @@ ALL_SLOTS = [SLOT_WEAPON, SLOT_HELMET, SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK, SLOT
 
 # маппинг имени предмета к слоту
 def slot_for_item(item_name: str) -> Optional[str]:
-    if item_name in {
-        HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
-        DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD
-    }:
+    if item_name in {HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
+                     DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD, BROAD_SWORD}:
         return SLOT_WEAPON
     if item_name in {HELMET}:
         return SLOT_HELMET
@@ -490,7 +501,7 @@ def slot_for_item(item_name: str) -> Optional[str]:
         return SLOT_BOOTS
     if item_name in {WINGS}:
         return SLOT_CLOAK
-    if item_name in {ARMOR}:
+    if item_name in {ARMOR, CHAIN_ARMOR}:
         return SLOT_ARMOR
     if item_name in {SHIELD}:
         return SLOT_GEAR
@@ -1271,6 +1282,8 @@ def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
         if name == JAMADHARS:        return "jam"
         if name == IFRIT_SWORD:      return "ifrit"
         if name == ORB_SUMMONER:     return "orb"
+        if name == BROAD_SWORD:      return "bs"
+        if name == CHAIN_ARMOR:      return "chain"
         return "x"
 
     rows = []
@@ -1800,6 +1813,8 @@ GRANT_CODES = {
     "jam":     ("equip", JAMADHARS),
     "ifrit":   ("equip", IFRIT_SWORD),
     "orb":     ("equip", ORB_SUMMONER),
+    "bs":      ("equip", BROAD_SWORD),
+    "chain":   ("equip", CHAIN_ARMOR),
 
     # стэковые предметы
     "key":     ("stack", GOLDEN_KEY),
@@ -2091,7 +2106,11 @@ async def callbacks(cq: CallbackQuery):
         elif mode == "jam":     item_name = JAMADHARS
         elif mode == "ifrit":   item_name = IFRIT_SWORD
         elif mode == "orb":     item_name = ORB_SUMMONER
+        elif mode == "bs":      item_name = BROAD_SWORD
+        elif mode == "chain":   item_name = CHAIN_ARMOR
         else:                   item_name = HALBERD
+
+    
 
         u.busy = True
         try:
