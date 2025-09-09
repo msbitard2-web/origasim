@@ -1287,6 +1287,7 @@ def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
 
 def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
     rows = []
+    # Если есть живой предмет и он ещё не 9 — показываем апгрейд + сохранение
     if u.item and u.item.alive and u.item.level < MAX_LEVEL:
         rows.append([
             InlineKeyboardButton(text="⚪ Улучшить",          callback_data=f"u:{owner_id}:up:n"),
@@ -1295,7 +1296,10 @@ def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(text="💾 Сохранить в инвентарь", callback_data=f"u:{owner_id}:inv:stash")])
 
     if u.item:
-        # общие кнопки при наличии предмета (живого или сломанного)
+        # Новая кнопка удаления текущего предмета (с подтверждением)
+        rows.append([InlineKeyboardButton(text="🗑 Удалить предмет", callback_data=f"u:{owner_id}:item:dropask")])
+
+        # Общие кнопки при наличии предмета
         rows.append([InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")])
         rows.append([InlineKeyboardButton(
             text=f"📦 Инвентарь ({len(u.inventory)}/{u.inv_capacity})",
@@ -1307,6 +1311,7 @@ def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
     else:
         # когда предмета нет — показываем меню создания
         return kb_create_menu(owner_id)
+
 
 def kb_busy(owner_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⏳ Обработка…", callback_data=f"u:{owner_id}:busy")]])
@@ -2272,6 +2277,7 @@ async def callbacks(cq: CallbackQuery):
 
         await safe_answer(cq, "Неизвестное действие инвентаря", show_alert=True)
         return
+
     if action == "chest":
         sub = mode  # open
         if sub == "open":
@@ -2284,31 +2290,54 @@ async def callbacks(cq: CallbackQuery):
                 await safe_answer(cq, f"Нужен {GOLDEN_KEY}", show_alert=True)
                 return
 
+            # Предупреждаем и не тратим ресурсы, если нет места
+            if len(u.inventory) >= u.inv_capacity:
+                await safe_answer(
+                    cq,
+                    "Инвентарь полон. Освободи хотя бы 1 слот и открой сундук снова.\n"
+                    "Сундук и ключ не потрачены.",
+                    show_alert=True,
+                )
+                return
+
             u.busy = True
             try:
                 await safe_answer(cq, "Открываю…")
-                u.stacks[GOLDEN_CHEST] = have_chest - 1
-                u.stacks[GOLDEN_KEY]   = have_key - 1
 
+                # Определяем награду ДО списания ресурсов
                 tier = _weighted_choice(CHEST_TIER_WEIGHTS)
-                reward_list = CHEST_REWARDS[tier]
-                kind, name_reward, val = random.choice(reward_list)
+                kind, name_reward, val = random.choice(CHEST_REWARDS[tier])
 
-                reward_text = _give_reward(u, kind, name_reward, val)
+                # Доп. защита (если внезапно места уже нет)
+                if kind == "equip" and len(u.inventory) >= u.inv_capacity:
+                    await safe_answer(cq, "Инвентарь полон. Сундук и ключ не потрачены.", show_alert=True)
+                    return
+
+                # Теперь тратим сундук и ключ
+                u.stacks[GOLDEN_CHEST] = have_chest - 1
+                u.stacks[GOLDEN_KEY]   = have_key   - 1
+
+                # Выдаём награду
+                if kind == "equip":
+                    u.inventory.append(ItemState(name=name_reward, level=val, alive=True))
+                    reward_text = f"{name_reward} +{val}"
+                else:
+                    u.stacks[name_reward] = u.stacks.get(name_reward, 0) + int(val)
+                    reward_text = f"{name_reward} ×{val}"
+
                 save_user_state(chat_id, owner_id)
-                log_chest_reward(chat_id=chat_id, user_id=user_id,
-                                 user_name=name, reward_text=reward_text)
+                log_chest_reward(chat_id=chat_id, user_id=user_id, user_name=name, reward_text=reward_text)
 
                 try:
                     await cq.message.answer(f"🎁 {name} открыл {GOLDEN_CHEST} и получил: {reward_text}")
                 except Exception:
                     pass
 
-                page = 0
+                # Показать инвентарь
                 await schedule_edit(
                     cq.message,
-                    text=inventory_text(u, page),
-                    reply_markup=kb_inventory(owner_id, u, page),
+                    text=inventory_text(u, 0),
+                    reply_markup=kb_inventory(owner_id, u, 0),
                 )
             finally:
                 u.busy = False
@@ -2316,6 +2345,7 @@ async def callbacks(cq: CallbackQuery):
 
         await safe_answer(cq, "Неизвестное действие сундука", show_alert=True)
         return
+
 
     if action == "gear":
         sub = mode  # open | unequip | noop
