@@ -62,9 +62,10 @@ def init_db():
             user_id   INTEGER NOT NULL,
             chat_id   INTEGER NOT NULL,
             data      TEXT    NOT NULL,
-            PRIMARY KEY (user_id, chat_id)
+            PRIMARY KEY (user_id)
         )
         """)
+         cur.execute("CREATE INDEX IF NOT EXISTS idx_states_user ON states(user_id)")
         cur.execute("""
         CREATE TABLE IF NOT EXISTS upgrades (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -672,7 +673,7 @@ def _user_from_dict(d: dict) -> UserState:
 STATES: Dict[Tuple[int, int], UserState] = {}
 
 def load_user_state(chat_id: int, user_id: int) -> UserState:
-    key = (chat_id, user_id)
+    key = (user_id)
     u = STATES.get(key)
     if u is not None:
         return u
@@ -680,8 +681,31 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
+        # 1) Пытаемся найти состояние ровно для этого (chat_id, user_id)
         cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
         row = cur.fetchone()
+
+        # 2) Если не нашли — ищем ЛЮБОЕ последнее состояние пользователя
+        if not row:
+            cur.execute("""
+                SELECT data FROM states
+                WHERE user_id=?
+                ORDER BY rowid DESC
+                LIMIT 1
+            """, (user_id,))
+            row_any = cur.fetchone()
+            if row_any:
+                # Скопируем найденное состояние в текущий чат (для будущих обращений)
+                try:
+                    data = row_any[0]
+                    cur.execute("REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
+                                (user_id, chat_id, data))
+                    con.commit()
+                    row = (data,)
+                except Exception:
+                    # даже если копирование не удалось — просто используем найденное в оперативке
+                    row = row_any
+
     finally:
         con.close()
 
@@ -690,6 +714,8 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
             data = json.loads(row[0])
             u = _user_from_dict(data)
         except Exception:
+            # Не парсится — НЕ создаём пустое состояние, а делаем «мягкий» дефолт и НЕ сохраняем обратно
+            log.exception("Corrupted state for user_id=%s chat_id=%s; serving default in-memory only", user_id, chat_id)
             u = UserState()
     else:
         u = UserState()
@@ -711,7 +737,7 @@ def _maybe_stack_drop(u: UserState, chat_id: int, user_id: int, user_name: str) 
 
 
 def save_user_state(chat_id: int, user_id: int):
-    key = (chat_id, user_id)
+    key = (user_id)
     u = STATES.get(key)
     if u is None:
         return
@@ -1487,6 +1513,8 @@ async def cmd_forge(m: Message):
     ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
     log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/forge", m.text or "")
     u = load_user_state(m.chat.id, m.from_user.id)
+    if u.item is None and not u.inventory and not u.stacks:
+    log.warning("Empty state on /forge: chat_id=%s user_id=%s (maybe new chat or migrated?)", m.chat.id, m.from_user.id)
     owner = m.from_user.id
     markup = kb_main(owner, u) if u.item else kb_create_menu(owner)
     name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
