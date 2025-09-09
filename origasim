@@ -1568,7 +1568,21 @@ async def cmd_forge(m: Message):
 async def cmd_create(m: Message):
     ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
     log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/create", m.text or "")
+
+    u = load_user_state(m.chat.id, m.from_user.id)
+    if u.item and u.item.alive:
+        name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
+        best = fmt_best(m.chat.id, m.from_user.id)
+        await m.reply(
+            "Сначала сохраните текущий предмет в инвентарь или удалите его.\n\n"
+            + panel_text(name, u, best_text=best),
+            reply_markup=kb_main(m.from_user.id, u),
+        )
+        return
+
     await m.reply("Выбери раздел:", reply_markup=kb_create_menu(m.from_user.id))
+
+
 
 @router.message(Command("status"))
 async def cmd_status(m: Message):
@@ -1954,11 +1968,14 @@ async def callbacks(cq: CallbackQuery):
         await safe_answer(cq, "Это не твоя панель", show_alert=True)
         return
 
-    if not _cooldown_ok(chat_id, user_id):
+    # Антиспам-кулдаун: НЕ блокируем 'back', 'st' и 'getnew'
+    if not _cooldown_ok(chat_id, user_id) and action not in ("back", "st", "getnew"):
         await safe_answer(cq, "Слишком часто, подожди мгновение…")
         return
 
-    if u.busy and action not in ("busy", "st"):
+    # Если уже что-то обрабатывается — разрешаем только безопасные действия
+    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew")
+    if u.busy and action not in SAFE_WHEN_BUSY:
         await safe_answer(cq, "Подождите, идёт обработка…")
         return
     if action == "busy":
@@ -1975,6 +1992,14 @@ async def callbacks(cq: CallbackQuery):
         return
 
     if action == "choose":
+        # предупреждаем, если у игрока в руках живой предмет ниже +9
+        if u.item and u.item.alive and u.item.level < MAX_LEVEL:
+            await safe_answer(
+                cq,
+                "Сначала сохраните текущий предмет в инвентарь или удалите его",
+                show_alert=True
+            )
+            return
         await safe_answer(cq, "Выбор предмета")
         await schedule_edit(
             cq.message,
@@ -2000,7 +2025,7 @@ async def callbacks(cq: CallbackQuery):
         u.busy = True
         try:
             await safe_answer(cq, "Выдаю новый…")
-            # просто заменяем текущий предмет на новый базового уровня
+            # заменяем текущий предмет на новый базового уровня
             u.item = ItemState(name=prev_name, level=base_lvl, alive=True)
             u.stats.attempts += 1  # как и при обычном создании
             save_user_state(chat_id, owner_id)
@@ -2014,12 +2039,24 @@ async def callbacks(cq: CallbackQuery):
             u.busy = False
         return
 
+    # ---- дальше оставь твои существующие ветки: 'crcat', 'cr', 'st', 'item', 'inv', 'chest', 'gear', 'up' ----
+
 
     if action == "crcat":
+        if u.item and u.item.alive:
+            await safe_answer(cq, "Сначала сохраните текущий предмет в инвентарь или удалите его", show_alert=True)
+            await schedule_edit(
+                cq.message,
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                reply_markup=kb_main(owner_id, u),
+            )
+            return
+
         try:
             cat_index = int(parts[3])
         except Exception:
             cat_index = 0
+
         await safe_answer(cq, "Раздел")
         await schedule_edit(
             cq.message,
@@ -2029,9 +2066,13 @@ async def callbacks(cq: CallbackQuery):
         return
 
     if action == "cr":
+        if u.item and u.item.alive:
+            await safe_answer(cq, "Сначала сохраните текущий предмет в инвентарь или удалите его", show_alert=True)
+            return
+
         if mode not in ("h","a","w","helmet","boots","gloves",
                         "ts","shield","bow","katars","esword",
-                        "dhal","jam","ifrit", "orb"):
+                        "dhal","jam","ifrit","orb"):
             await safe_answer(cq, "Выбери из списка", show_alert=True)
             return
 
@@ -2067,6 +2108,7 @@ async def callbacks(cq: CallbackQuery):
         finally:
             u.busy = False
         return
+    # ▲▲▲ ВНУТРИ callbacks ▲▲▲
 
     if action == "st":
         text = panel_text(name, u, best_text=fmt_best(chat_id, owner_id))
