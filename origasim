@@ -291,6 +291,8 @@ SHIELD           = "Большой щит"
 ELF_BOW          = "Эльфийский лук"
 HELL_KATARS      = "Адские катары"
 ELF_SWORD        = "Эльфийский меч"
+BROAD_SWORD      = "Широкий меч"
+CHAIN_ARMOR      = "Кольчужный доспех"
 
 # --- сундуки/ключи (стэкаемые) ---
 GOLDEN_CHEST = "Золотой сундук"
@@ -366,6 +368,16 @@ EQUIP_CONFIG = {
          "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:16, 9:14},
          "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:20, 9:16},
     },
+
+     BROAD_SWORD: {
+         "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:33, 7:20, 8:16, 9:14},
+         "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:50, 7:25, 8:20, 9:16},
+    },
+
+     CHAIN_ARMOR: {
+         "normal":  {1:100, 2:50, 3:33, 4:33, 5:33, 6:25, 7:25, 8:20, 9:16},
+         "blessed": {1:100, 2:100, 3:50, 4:50, 5:50, 6:33, 7:33, 8:25, 9:20},
+     },
 
 
     # Легендарки
@@ -455,14 +467,15 @@ KEY_DROP_PCT   = float(os.getenv("KEY_DROP_PCT", "2.5"))
 CHEST_DROP_PCT = float(os.getenv("CHEST_DROP_PCT", "2.5"))
 
 CATEGORIES = {
-    "Оружия":   [HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER], 
-    "Доспехи":  [ARMOR],
-    "Снаряжение": [SHIELD],
-    "Плащи":    [WINGS],
-    "Шлемы":    [HELMET],
-    "Сапоги":   [BOOTS],
-    "Перчатки": [GLOVES],
+    "Оружия":      [HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER, BROAD_SWORD],
+    "Доспехи":     [ARMOR, CHAIN_ARMOR],
+    "Снаряжение":  [SHIELD],
+    "Плащи":       [WINGS],
+    "Шлемы":       [HELMET],
+    "Сапоги":      [BOOTS],
+    "Перчатки":    [GLOVES],
 }
+
 
 # --- слоты экипировки ---
 SLOT_WEAPON   = "weapon"
@@ -477,10 +490,8 @@ ALL_SLOTS = [SLOT_WEAPON, SLOT_HELMET, SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK, SLOT
 
 # маппинг имени предмета к слоту
 def slot_for_item(item_name: str) -> Optional[str]:
-    if item_name in {
-        HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
-        DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD
-    }:
+    if item_name in {HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
+                     DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD, BROAD_SWORD}:
         return SLOT_WEAPON
     if item_name in {HELMET}:
         return SLOT_HELMET
@@ -490,7 +501,7 @@ def slot_for_item(item_name: str) -> Optional[str]:
         return SLOT_BOOTS
     if item_name in {WINGS}:
         return SLOT_CLOAK
-    if item_name in {ARMOR}:
+    if item_name in {ARMOR, CHAIN_ARMOR}:
         return SLOT_ARMOR
     if item_name in {SHIELD}:
         return SLOT_GEAR
@@ -1271,6 +1282,8 @@ def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
         if name == JAMADHARS:        return "jam"
         if name == IFRIT_SWORD:      return "ifrit"
         if name == ORB_SUMMONER:     return "orb"
+        if name == BROAD_SWORD:      return "bs"
+        if name == CHAIN_ARMOR:      return "chain"
         return "x"
 
     rows = []
@@ -1800,6 +1813,8 @@ GRANT_CODES = {
     "jam":     ("equip", JAMADHARS),
     "ifrit":   ("equip", IFRIT_SWORD),
     "orb":     ("equip", ORB_SUMMONER),
+    "bs":      ("equip", BROAD_SWORD),
+    "chain":   ("equip", CHAIN_ARMOR),
 
     # стэковые предметы
     "key":     ("stack", GOLDEN_KEY),
@@ -2066,40 +2081,63 @@ async def callbacks(cq: CallbackQuery):
         return
 
     if action == "cr":
-        if u.item and u.item.alive:
-            await safe_answer(cq, "Сначала сохраните текущий предмет в инвентарь или удалите его", show_alert=True)
-            return
-
-        if mode not in ("h","a","w","helmet","boots","gloves",
-                        "ts","shield","bow","katars","esword",
-                        "dhal","jam","ifrit","orb"):
+        # Разрешённые коды для создания
+        if mode not in (
+            "h", "a", "w", "helmet", "boots", "gloves",
+            "ts", "shield", "bow", "katars", "esword",
+            "dhal", "jam", "ifrit", "orb",
+            "bs", "chain"
+        ):
             await safe_answer(cq, "Выбери из списка", show_alert=True)
             return
 
-        if   mode == "h":       item_name = HALBERD
-        elif mode == "a":       item_name = ARMOR
-        elif mode == "w":       item_name = WINGS
-        elif mode == "helmet":  item_name = HELMET
-        elif mode == "boots":   item_name = BOOTS
-        elif mode == "gloves":  item_name = GLOVES
-        elif mode == "ts":      item_name = TWO_HANDED_SWORD
-        elif mode == "shield":  item_name = SHIELD
-        elif mode == "bow":     item_name = ELF_BOW
-        elif mode == "katars":  item_name = HELL_KATARS
-        elif mode == "esword":  item_name = ELF_SWORD
-        elif mode == "dhal":    item_name = DAMASCUS_HALBERD
-        elif mode == "jam":     item_name = JAMADHARS
-        elif mode == "ifrit":   item_name = IFRIT_SWORD
-        elif mode == "orb":     item_name = ORB_SUMMONER
-        else:                   item_name = HALBERD
+        # Маппинг код -> имя предмета
+        if mode == "h":
+            item_name = HALBERD
+        elif mode == "a":
+            item_name = ARMOR
+        elif mode == "w":
+            item_name = WINGS
+        elif mode == "helmet":
+            item_name = HELMET
+        elif mode == "boots":
+            item_name = BOOTS
+        elif mode == "gloves":
+            item_name = GLOVES
+        elif mode == "ts":
+            item_name = TWO_HANDED_SWORD
+        elif mode == "shield":
+            item_name = SHIELD
+        elif mode == "bow":
+            item_name = ELF_BOW
+        elif mode == "katars":
+            item_name = HELL_KATARS
+        elif mode == "esword":
+            item_name = ELF_SWORD
+        elif mode == "dhal":
+            item_name = DAMASCUS_HALBERD
+        elif mode == "jam":
+            item_name = JAMADHARS
+        elif mode == "ifrit":
+            item_name = IFRIT_SWORD
+        elif mode == "orb":
+            item_name = ORB_SUMMONER
+        elif mode == "bs":
+            item_name = BROAD_SWORD
+        elif mode == "chain":
+            item_name = CHAIN_ARMOR
+        else:
+            item_name = HALBERD
 
         u.busy = True
         try:
             await safe_answer(cq, "Обрабатываю…")
             await set_busy_ui(cq.message, owner_id, name, u)
+
             u.item = ItemState(name=item_name, level=initial_level_for(item_name), alive=True)
             u.stats.attempts += 1
             save_user_state(chat_id, owner_id)
+
             await schedule_edit(
                 cq.message,
                 text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
@@ -2108,6 +2146,7 @@ async def callbacks(cq: CallbackQuery):
         finally:
             u.busy = False
         return
+
     # ▲▲▲ ВНУТРИ callbacks ▲▲▲
 
     if action == "st":
