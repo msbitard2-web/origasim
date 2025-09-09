@@ -1287,19 +1287,18 @@ def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
 
 def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
     rows = []
-    # Если есть живой предмет и он ещё не 9 — показываем апгрейд + сохранение
-    if u.item and u.item.alive and u.item.level < MAX_LEVEL:
-        rows.append([
-            InlineKeyboardButton(text="⚪ Улучшить",          callback_data=f"u:{owner_id}:up:n"),
-            InlineKeyboardButton(text="🟡 Улучшить (благая)", callback_data=f"u:{owner_id}:up:b"),
-        ])
+    if u.item and u.item.alive:
+        # Кнопки апгрейда показываем только если ещё не максимум
+        if u.item.level < MAX_LEVEL:
+            rows.append([
+                InlineKeyboardButton(text="⚪ Улучшить",          callback_data=f"u:{owner_id}:up:n"),
+                InlineKeyboardButton(text="🟡 Улучшить (благая)", callback_data=f"u:{owner_id}:up:b"),
+            ])
+        # А вот сохранять можно всегда, даже на +9
         rows.append([InlineKeyboardButton(text="💾 Сохранить в инвентарь", callback_data=f"u:{owner_id}:inv:stash")])
 
     if u.item:
-        # Новая кнопка удаления текущего предмета (с подтверждением)
         rows.append([InlineKeyboardButton(text="🗑 Удалить предмет", callback_data=f"u:{owner_id}:item:dropask")])
-
-        # Общие кнопки при наличии предмета
         rows.append([InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")])
         rows.append([InlineKeyboardButton(
             text=f"📦 Инвентарь ({len(u.inventory)}/{u.inv_capacity})",
@@ -1309,8 +1308,8 @@ def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(text="Статус", callback_data=f"u:{owner_id}:st")])
         return InlineKeyboardMarkup(inline_keyboard=rows)
     else:
-        # когда предмета нет — показываем меню создания
         return kb_create_menu(owner_id)
+
 
 
 def kb_busy(owner_id: int) -> InlineKeyboardMarkup:
@@ -2166,7 +2165,7 @@ async def callbacks(cq: CallbackQuery):
             if idx < 0 or idx >= len(u.inventory):
                 await safe_answer(cq, "Нет такого слота", show_alert=True)
                 return
-            if u.item and u.item.alive and u.item.level < MAX_LEVEL:
+            if u.item and u.item.alive:
                 await safe_answer(cq, "Сначала сохрани или сломай текущий предмет", show_alert=True)
                 return
 
