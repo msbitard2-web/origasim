@@ -1,0 +1,2466 @@
+
+
+# -*- coding: utf-8 -*- 
+# R2 Online: симулятор заточки для групп
+
+import os
+import asyncio
+import logging
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Set, Tuple, List
+import sqlite3
+import json
+from pathlib import Path
+from datetime import datetime
+import json as _json
+
+# --- .env загрузка ---
+def _load_env():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        if os.path.exists(".env"):
+            with open(".env", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+_load_env()
+
+from aiogram import Bot, Dispatcher, Router, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode, ChatType
+from aiogram.filters import CommandStart, Command
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from aiogram.types.error_event import ErrorEvent
+from aiogram.types import BotCommandScopeChatMember, BotCommandScopeChat
+
+# ---------- логи ----------
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("r2-sharpen-bot")
+
+# ---------- персистентное хранилище ----------
+DB_PATH = os.getenv("STATE_DB", "/opt/origasim-data/state.sqlite3")
+
+def _ensure_db_dir():
+    p = Path(DB_PATH).parent
+    p.mkdir(parents=True, exist_ok=True)
+
+def init_db():
+    _ensure_db_dir()
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS states (
+            user_id   INTEGER NOT NULL,
+            chat_id   INTEGER NOT NULL,
+            data      TEXT    NOT NULL,
+            PRIMARY KEY (user_id, chat_id)
+        )
+        """)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS upgrades (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts         INTEGER NOT NULL,
+            user_id    INTEGER NOT NULL,
+            chat_id    INTEGER NOT NULL,
+            user_name  TEXT    NOT NULL,
+            item_name  TEXT    NOT NULL,
+            from_lvl   INTEGER NOT NULL,
+            to_lvl     INTEGER NOT NULL,
+            mode       TEXT    NOT NULL,
+            roll       INTEGER NOT NULL,
+            chance     INTEGER NOT NULL
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_to9 ON upgrades(item_name, to_lvl)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_user ON upgrades(user_id)")
+
+        # сундуки
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS chest_rewards (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts        INTEGER NOT NULL,
+            user_id   INTEGER NOT NULL,
+            chat_id   INTEGER NOT NULL,
+            user_name TEXT    NOT NULL,
+            reward    TEXT    NOT NULL
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_ts ON chest_rewards(ts)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_user ON chest_rewards(user_id)")
+
+        # никнеймы игроков (устаревшая локальная таблица, оставлена для миграции)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS players (
+            chat_id       INTEGER NOT NULL,
+            user_id       INTEGER NOT NULL,
+            nickname      TEXT    NOT NULL COLLATE NOCASE,
+            created_ts    INTEGER NOT NULL,
+            last_seen_ts  INTEGER NOT NULL,
+            PRIMARY KEY (chat_id, user_id)
+        )
+        """)
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_chat_nick ON players(chat_id, nickname)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_players_seen ON players(chat_id, last_seen_ts DESC)")
+
+        # --- глобальные игроки и присутствие по чатам ---
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS players_global (
+            user_id      INTEGER PRIMARY KEY,
+            nickname     TEXT    NOT NULL COLLATE NOCASE,
+            created_ts   INTEGER NOT NULL,
+            last_seen_ts INTEGER NOT NULL
+        )
+        """)
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_global_nick ON players_global(nickname)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_players_global_seen ON players_global(last_seen_ts DESC)")
+
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS memberships (
+            chat_id      INTEGER NOT NULL,
+            user_id      INTEGER NOT NULL,
+            last_seen_ts INTEGER NOT NULL,
+            PRIMARY KEY(chat_id, user_id),
+            FOREIGN KEY(user_id) REFERENCES players_global(user_id) ON DELETE CASCADE
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_chat_seen ON memberships(chat_id, last_seen_ts DESC)")
+
+        # лучший ап игрока в данном чате
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS best_achievements (
+            user_id   INTEGER NOT NULL,
+            chat_id   INTEGER NOT NULL,
+            item_name TEXT    NOT NULL,
+            level     INTEGER NOT NULL,
+            ts        INTEGER NOT NULL,
+            PRIMARY KEY (user_id, chat_id)
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_best_level ON best_achievements(chat_id, level DESC)")
+
+        # --- АУДИТ: действия и нажатия пользователей ---
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS audit_events (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts         INTEGER NOT NULL,
+            chat_id    INTEGER NOT NULL,
+            user_id    INTEGER NOT NULL,
+            user_name  TEXT    NOT NULL,
+            kind       TEXT    NOT NULL, -- 'command' | 'callback'
+            action     TEXT    NOT NULL, -- название команды или Action из callback
+            payload    TEXT    NOT NULL  -- полный текст сообщения/данные callback
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_user_ts ON audit_events(user_id, ts DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_chat_ts ON audit_events(chat_id, ts DESC)")
+
+        # миграция со старой таблицы players, если была
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='players'")
+        has_legacy = cur.fetchone() is not None
+        if has_legacy:
+            # если глобальная пустая — перетаскиваем данные
+            cur.execute("SELECT COUNT(*) FROM players_global")
+            empty = (cur.fetchone() or (0,))[0] == 0
+            if empty:
+                # в глобальную: по user_id, берём любой ник, самый ранний created и последний seen
+                cur.execute("""
+                    INSERT OR IGNORE INTO players_global(user_id, nickname, created_ts, last_seen_ts)
+                    SELECT user_id,
+                           MIN(nickname),
+                           MIN(created_ts),
+                           MAX(last_seen_ts)
+                    FROM players
+                    GROUP BY user_id
+                """)
+                # в memberships: все пары чат-пользователь с последним seen
+                cur.execute("""
+                    INSERT OR IGNORE INTO memberships(chat_id, user_id, last_seen_ts)
+                    SELECT chat_id, user_id, MAX(last_seen_ts)
+                    FROM players
+                    GROUP BY chat_id, user_id
+                """)
+
+        con.commit()
+    finally:
+        con.close()
+
+
+# ---------- токены и админы ----------
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise SystemExit("Не задан BOT_TOKEN. Пропиши в .env рядом со скриптом.")
+
+ADMIN_IDS: Set[int] = set()
+_admin_env = (os.getenv("ADMIN_IDS") or "").strip()
+if _admin_env:
+    try:
+        ADMIN_IDS = {int(x) for x in _admin_env.split(",") if x.strip()}
+    except ValueError:
+        log.warning("ADMIN_IDS задан криво. Ожидаю числа через запятую.")
+
+# ---------- админ-логирование ----------
+ADMIN_LOG_CHAT_ID = int(os.getenv("ADMIN_LOG_CHAT_ID", "0"))  # если >0 — присылать апы в этот чат
+LOG_DIR = os.getenv("LOG_DIR", "/opt/origasim-data/logs")
+LOG_FILE = os.path.join(LOG_DIR, "upgrades.ndjson")
+EVENT_LOG_FILE = os.path.join(LOG_DIR, "events.ndjson")  # новые события пользователя (команды/нажатия)
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+def _ensure_log_dir():
+    try:
+        Path(LOG_DIR).mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+
+
+# ---------- параметры анти-флуда ----------
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = float((os.getenv(name) or "").strip())
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int((os.getenv(name) or "").strip())
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+EDIT_RATE_SECONDS = _env_float("EDIT_RATE_SECONDS", 1.5)
+EDIT_DEBOUNCE_MS  = _env_int("EDIT_DEBOUNCE_MS", 350)
+USER_COOLDOWN_SEC = _env_float("USER_COOLDOWN_MS", 350) / 1000
+FLOOD_FALLBACK    = _env_int("FLOOD_FALLBACK", 1) == 1
+RETRY_THRESHOLD   = _env_float("RETRY_THRESHOLD_SEC", 3.0)
+
+# ---------- предметы и шансы ----------
+HALBERD = "Железная алебарда"
+ARMOR   = "Железный пластинчатый доспех"
+WINGS   = "Крылья жизни"
+HELMET  = "Стальной шлем"
+BOOTS   = "Стальные сапоги"
+GLOVES  = "Стальные перчатки"
+
+# NEW
+TWO_HANDED_SWORD = "Двуручный меч"
+SHIELD           = "Большой щит"
+ELF_BOW          = "Эльфийский лук"
+HELL_KATARS      = "Адские катары"
+ELF_SWORD        = "Эльфийский меч"
+
+# --- сундуки/ключи (стэкаемые) ---
+GOLDEN_CHEST = "Золотой сундук"
+GOLDEN_KEY   = "Золотой ключ"
+
+# --- новые оружия ---
+DAMASCUS_HALBERD = "Дамасская алебарда"
+JAMADHARS        = "Джамадхары убийцы"
+IFRIT_SWORD      = "Меч Ифрита"
+ORB_SUMMONER     = "Орб Призывателя"
+
+MAX_LEVEL = 9
+
+EQUIP_CONFIG = {
+    HALBERD: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:14, 8:11, 9:9},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:16, 8:12, 9:10},
+    },
+
+    # Двуручный меч
+    TWO_HANDED_SWORD: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+
+    ARMOR: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:50, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+
+    # Щит
+    SHIELD: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:50, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+
+    WINGS: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:33, 6:25, 7:25, 8:20, 9:20},
+        "blessed": {1:100, 2:100, 3:50, 4:50, 5:50, 6:33, 7:33, 8:25, 9:25},
+    },
+    HELMET: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:50, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    BOOTS: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:50, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    GLOVES: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:50, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+
+    # Эльфийский лук
+    ELF_BOW: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+
+    # Адские катары
+    HELL_KATARS: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:14, 9:11},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:16, 9:12},
+    },
+
+    # Эльфийский меч
+    ELF_SWORD: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+
+     ORB_SUMMONER: {
+         "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:16, 9:14},
+         "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:20, 9:16},
+    },
+
+
+    # Легендарки
+    DAMASCUS_HALBERD: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:14, 8:11, 9:9},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:16, 8:12, 9:10},
+    },
+
+    JAMADHARS: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:14, 8:11, 9:10},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:16, 8:12, 9:11},
+    },
+
+    IFRIT_SWORD: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:14, 8:11, 9:9},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:16, 8:12, 9:10},
+    },
+}
+
+# Веса по рангам (можно подкрутить под себя)
+CHEST_TIER_WEIGHTS = {
+    "common":    60,
+    "uncommon":  24,
+    "rare":      10,
+    "epic":       5,
+    "legendary":  1,
+}
+
+# Списки наград по рангам
+CHEST_REWARDS = {
+    "common": [
+        ("equip", HALBERD,          4),
+        ("equip", TWO_HANDED_SWORD, 4),
+        ("equip", ELF_BOW,          4),
+        ("equip", ELF_SWORD,        4),
+        ("equip", HELL_KATARS,      4),
+        ("equip", HELMET,           3),
+        ("equip", BOOTS,            3),
+        ("equip", GLOVES,           3),
+        ("equip", ORB_SUMMONER,     4),
+    ],
+    "uncommon": [
+        ("equip", HALBERD,          6),
+        ("equip", TWO_HANDED_SWORD, 6),
+        ("equip", ELF_BOW,          6),
+        ("equip", ELF_SWORD,        6),
+        ("equip", HELL_KATARS,      6),
+        ("equip", BOOTS,            5),
+        ("equip", HELMET,           5),
+        ("equip", GLOVES,           5),
+        ("stack", GOLDEN_KEY,       5),
+        ("stack", GOLDEN_CHEST,     5),
+        ("equip", ORB_SUMMONER,     6),
+    ],
+    "rare": [
+        ("equip", HALBERD,          7),
+        ("equip", TWO_HANDED_SWORD, 7),
+        ("equip", ELF_BOW,          7),
+        ("equip", ELF_SWORD,        7),
+        ("equip", HELL_KATARS,      7),
+        ("equip", BOOTS,            6),
+        ("equip", HELMET,           6),
+        ("equip", GLOVES,           6),
+        ("stack", GOLDEN_KEY,      10),
+        ("stack", GOLDEN_CHEST,    10),
+        ("equip", ORB_SUMMONER,     7),
+    ],
+    "epic": [
+        ("equip", HALBERD,          8),
+        ("equip", TWO_HANDED_SWORD, 8),
+        ("equip", ELF_BOW,          8),
+        ("equip", ELF_SWORD,        8),
+        ("equip", HELL_KATARS,      8),
+        ("equip", BOOTS,            7),
+        ("equip", HELMET,           7),
+        ("equip", GLOVES,           7),
+        ("equip", ORB_SUMMONER,     8),
+    ],
+    "legendary": [
+        ("equip", DAMASCUS_HALBERD, 3),
+        ("equip", JAMADHARS,        3),
+        ("equip", IFRIT_SWORD,      3),
+    ],
+}
+
+KEY_DROP_PCT   = float(os.getenv("KEY_DROP_PCT", "2.5"))
+CHEST_DROP_PCT = float(os.getenv("CHEST_DROP_PCT", "2.5"))
+
+CATEGORIES = {
+    "Оружия":   [HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER], 
+    "Доспехи":  [ARMOR],
+    "Снаряжение": [SHIELD],
+    "Плащи":    [WINGS],
+    "Шлемы":    [HELMET],
+    "Сапоги":   [BOOTS],
+    "Перчатки": [GLOVES],
+}
+
+# --- слоты экипировки ---
+SLOT_WEAPON   = "weapon"
+SLOT_HELMET   = "helmet"
+SLOT_GLOVES   = "gloves"
+SLOT_BOOTS    = "boots"
+SLOT_CLOAK    = "cloak"
+SLOT_ARMOR    = "armor"
+SLOT_GEAR     = "gear"   # щит и пр. "снаряжение"
+
+ALL_SLOTS = [SLOT_WEAPON, SLOT_HELMET, SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK, SLOT_ARMOR, SLOT_GEAR]
+
+# маппинг имени предмета к слоту
+def slot_for_item(item_name: str) -> Optional[str]:
+    if item_name in {
+        HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
+        DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD
+    }:
+        return SLOT_WEAPON
+    if item_name in {HELMET}:
+        return SLOT_HELMET
+    if item_name in {GLOVES}:
+        return SLOT_GLOVES
+    if item_name in {BOOTS}:
+        return SLOT_BOOTS
+    if item_name in {WINGS}:
+        return SLOT_CLOAK
+    if item_name in {ARMOR}:
+        return SLOT_ARMOR
+    if item_name in {SHIELD}:
+        return SLOT_GEAR
+    return None
+
+
+def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
+    table = EQUIP_CONFIG.get(item_name, {}).get(mode, {})
+    return table.get(next_level, 0)
+
+def initial_level_for(item_name: str) -> int:
+    # Оружия -> +3, остальная экипировка -> +1
+    WEAPON_SET = set(CATEGORIES.get("Оружия", [])) | {DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD, ORB_SUMMONER}
+    if item_name in WEAPON_SET:
+        return 3
+    for cat_name, items in CATEGORIES.items():
+        if cat_name != "Оружия" and item_name in items:
+            return 1
+    return 0
+
+
+# ---------- никнеймы игроков ----------
+NICK_MIN = 3
+NICK_MAX = 20
+NICK_ALLOWED = "абвгдеёжзийклмнопрстуфхцчшщьыэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЬЫЭЮЯa-zA-Z0-9_-"
+
+def _validate_nick(nick: str) -> Optional[str]:
+    nick = (nick or "").strip()
+    if not (NICK_MIN <= len(nick) <= NICK_MAX):
+        return f"Ник должен быть длиной от {NICK_MIN} до {NICK_MAX} символов"
+    for ch in nick:
+        if ch.isalnum():
+            continue
+        if ch in "_- ":
+            continue
+        if ch in NICK_ALLOWED:
+            continue
+        return "Недопустимые символы в нике"
+    return None
+
+def ensure_player(chat_id: int, user_id: int, fallback_name: str) -> None:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        # players_global
+        cur.execute("SELECT 1 FROM players_global WHERE user_id=?", (user_id,))
+        row = cur.fetchone()
+        now = int(time.time())
+        if row:
+            # обновим last_seen в глобальной и в memberships
+            cur.execute("UPDATE players_global SET last_seen_ts=? WHERE user_id=?", (now, user_id))
+        else:
+            base = (fallback_name or f"user{user_id}").strip()
+            if len(base) > NICK_MAX:
+                base = base[:NICK_MAX]
+            nick = base if not _validate_nick(base) else f"player{user_id % 10000}"
+            # гарантируем уникальность ника глобально
+            for i in range(0, 100):
+                trial = nick if i == 0 else (nick[:max(1, NICK_MAX - len(str(i)) - 1)] + f"_{i}").strip("_")
+                try:
+                    cur.execute(
+                        "INSERT INTO players_global(user_id, nickname, created_ts, last_seen_ts) VALUES (?, ?, ?, ?)",
+                        (user_id, trial, now, now)
+                    )
+                    break
+                except sqlite3.IntegrityError:
+                    continue
+        # memberships
+        cur.execute("INSERT OR IGNORE INTO memberships(chat_id, user_id, last_seen_ts) VALUES (?, ?, ?)",
+                    (chat_id, user_id, now))
+        cur.execute("UPDATE memberships SET last_seen_ts=? WHERE chat_id=? AND user_id=?",
+                    (now, chat_id, user_id))
+        con.commit()
+    finally:
+        con.close()
+
+def set_nickname(chat_id: int, user_id: int, nickname: str) -> Optional[str]:
+    err = _validate_nick(nickname)
+    if err:
+        return err
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        now = int(time.time())
+         # глобальная замена ника
+        try:
+            cur.execute("""
+                INSERT INTO players_global(user_id, nickname, created_ts, last_seen_ts)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET nickname=excluded.nickname, last_seen_ts=excluded.last_seen_ts
+            """, (user_id, nickname.strip(), now, now))
+        except sqlite3.IntegrityError:
+            return "Такой ник уже занят"
+        # пометим присутствие в чате
+        cur.execute("INSERT OR IGNORE INTO memberships(chat_id, user_id, last_seen_ts) VALUES (?, ?, ?)",
+                    (chat_id, user_id, now))
+        cur.execute("UPDATE memberships SET last_seen_ts=? WHERE chat_id=? AND user_id=?",
+                    (now, chat_id, user_id))
+        con.commit()
+        return None
+    finally:
+        con.close()
+
+def get_nickname(chat_id: int, user_id: int) -> Optional[str]:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT nickname FROM players_global WHERE user_id=?", (user_id,))
+        row = cur.fetchone()
+        return row[0] if row else None
+    finally:
+        con.close()
+
+def display_name(chat_id: int, user_id: int, fallback_name: str) -> str:
+    nick = get_nickname(chat_id, user_id)
+    return nick or fallback_name
+
+
+# ---------- состояние ----------
+@dataclass
+class ForgeStats:
+    attempts: int = 0
+    success: int = 0
+    broken: int = 0
+
+@dataclass
+class ItemState:
+    name: str = HALBERD
+    level: int = 0
+    alive: bool = True
+
+@dataclass
+class UserState:
+    item: Optional[ItemState] = None
+    stats: ForgeStats = field(default_factory=ForgeStats)
+    inventory: List[ItemState] = field(default_factory=list)
+    inv_capacity: int = 25
+    busy: bool = False
+    stacks: Dict[str, int] = field(default_factory=dict)  # 🔑 и 🎁
+    equipment: Dict[str, Optional[ItemState]] = field(default_factory=lambda: {s: None for s in ALL_SLOTS})
+
+def _weighted_choice(weights: Dict[str, int]) -> str:
+    total = sum(weights.values())
+    r = random.uniform(0, total)
+    cum = 0.0
+    for k, w in weights.items():
+        cum += w
+        if r <= cum:
+            return k
+    return list(weights.keys())[-1]
+
+def _award_text(kind: str, name: str, val: int) -> str:
+    if kind == "equip":
+        return f"{name} +{val}"
+    else:
+        return f"{name} ×{val}"
+
+def _give_reward(u: UserState, kind: str, name: str, val: int) -> str:
+    if kind == "equip":
+        if len(u.inventory) >= u.inv_capacity:
+            return f"{_award_text(kind, name, val)} (не поместилось: инвентарь полон)"
+        u.inventory.append(ItemState(name=name, level=val, alive=True))
+        return _award_text(kind, name, val)
+    else:
+        u.stacks[name] = u.stacks.get(name, 0) + int(val)
+        return _award_text(kind, name, val)
+
+def _item_to_dict(it: ItemState) -> dict:
+    return {"name": it.name, "level": it.level, "alive": it.alive}
+
+def _item_from_dict(d: dict) -> ItemState:
+    return ItemState(name=d.get("name", HALBERD),
+                     level=int(d.get("level", 0)),
+                     alive=bool(d.get("alive", True)))
+
+def _user_to_dict(u: UserState) -> dict:
+    return {
+        "item": _item_to_dict(u.item) if u.item else None,
+        "stats": {"attempts": u.stats.attempts, "success": u.stats.success, "broken": u.stats.broken},
+        "inventory": [_item_to_dict(x) for x in u.inventory],
+        "inv_capacity": u.inv_capacity,
+        "stacks": u.stacks,
+        "equipment": {slot: (_item_to_dict(it) if it else None) for slot, it in u.equipment.items()},
+    }
+
+def _user_from_dict(d: dict) -> UserState:
+    it = d.get("item")
+    stats = d.get("stats", {})
+    inv = d.get("inventory", [])
+    # назад-совместимость: если нет equipment — создаём пустые слоты
+    raw_eq = d.get("equipment") or {}
+    equipment = {s: None for s in ALL_SLOTS}
+    for slot, val in raw_eq.items():
+        if slot in equipment and val:
+            equipment[slot] = _item_from_dict(val)
+
+    return UserState(
+        item=_item_from_dict(it) if it else None,
+        stats=ForgeStats(
+            attempts=int(stats.get("attempts", 0)),
+            success=int(stats.get("success", 0)),
+            broken=int(stats.get("broken", 0)),
+        ),
+        inventory=[_item_from_dict(x) for x in inv],
+        inv_capacity=max(25, int(d.get("inv_capacity", 25))),
+        busy=False,
+        stacks=dict(d.get("stacks", {})),
+        equipment=equipment,
+    )
+
+# ключ состояния — (chat_id, user_id)
+STATES: Dict[Tuple[int, int], UserState] = {}
+
+def load_user_state(chat_id: int, user_id: int) -> UserState:
+    key = (chat_id, user_id)
+    u = STATES.get(key)
+    if u is not None:
+        return u
+
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
+        row = cur.fetchone()
+    finally:
+        con.close()
+
+    if row:
+        try:
+            data = json.loads(row[0])
+            u = _user_from_dict(data)
+        except Exception:
+            u = UserState()
+    else:
+        u = UserState()
+
+    STATES[key] = u
+    return u
+
+def _maybe_stack_drop(u: UserState, chat_id: int, user_id: int, user_name: str) -> List[str]:
+    got = []
+    if random.random() * 100 < KEY_DROP_PCT:
+        u.stacks[GOLDEN_KEY] = u.stacks.get(GOLDEN_KEY, 0) + 1
+        got.append(GOLDEN_KEY)
+    if random.random() * 100 < CHEST_DROP_PCT:
+        u.stacks[GOLDEN_CHEST] = u.stacks.get(GOLDEN_CHEST, 0) + 1
+        got.append(GOLDEN_CHEST)
+    if got:
+        save_user_state(chat_id, user_id)
+    return got
+
+
+def save_user_state(chat_id: int, user_id: int):
+    key = (chat_id, user_id)
+    u = STATES.get(key)
+    if u is None:
+        return
+    data = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":"))
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)", (user_id, chat_id, data))
+        con.commit()
+    finally:
+        con.close()
+
+# ---------- лог апгрейдов (один раз) ----------
+def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
+                        item_name: str, from_lvl: int, to_lvl: int,
+                        mode: str, roll: int, chance: int) -> None:
+    # 1) Запись в БД
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            INSERT INTO upgrades (ts, user_id, chat_id, user_name, item_name, from_lvl, to_lvl, mode, roll, chance)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (int(time.time()), user_id, chat_id, user_name, item_name, from_lvl, to_lvl, mode, roll, chance))
+        con.commit()
+    finally:
+        con.close()
+
+    # 2) NDJSON-файл (локальный лог)
+    try:
+        _ensure_log_dir()
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(_json.dumps({
+                "ts": int(time.time()),
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "user_name": user_name,
+                "item_name": item_name,
+                "from": from_lvl,
+                "to": to_lvl,
+                "mode": mode,
+                "roll": roll,
+                "chance": chance
+            }, ensure_ascii=False) + "\n")
+    except Exception:
+        logging.exception("write log file failed")
+
+    # 3) Уведомление в админ-чат
+    if ADMIN_LOG_CHAT_ID > 0 and BOT_SINGLETON:
+        try:
+            mode_ru = "благая" if mode == "blessed" else "обычный"
+            text = (f"✅ {user_name} (id:{user_id}) — {item_name} +{from_lvl}→+{to_lvl} "
+                    f"| {mode_ru}, шанс {chance}%, бросок {roll}")
+            asyncio.create_task(BOT_SINGLETON.send_message(ADMIN_LOG_CHAT_ID, text))
+        except Exception:
+            pass
+
+def log_chest_reward(*, chat_id: int, user_id: int, user_name: str, reward_text: str) -> None:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            INSERT INTO chest_rewards (ts, user_id, chat_id, user_name, reward)
+            VALUES (?, ?, ?, ?, ?)
+        """, (int(time.time()), user_id, chat_id, user_name, reward_text))
+        con.commit()
+    finally:
+        con.close()
+    if ADMIN_LOG_CHAT_ID > 0 and BOT_SINGLETON:
+        try:
+            asyncio.create_task(BOT_SINGLETON.send_message(
+                ADMIN_LOG_CHAT_ID,
+                f"🎁 {user_name} (id:{user_id}) открыл {GOLDEN_CHEST} и получил: {reward_text}"
+            ))
+        except Exception:
+            pass
+
+def fetch_recent_chest_rewards(limit: int = 30) -> List[Tuple]:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            SELECT ts, user_name, user_id, reward
+            FROM chest_rewards
+            ORDER BY ts DESC
+            LIMIT ?
+        """, (limit,))
+        return cur.fetchall()
+    finally:
+        con.close()
+
+
+def fetch_recent_plus7plus(limit: int = 20) -> List[Tuple]:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            SELECT ts, user_name, user_id, item_name, from_lvl, to_lvl
+            FROM upgrades
+            WHERE to_lvl >= 7
+            ORDER BY ts DESC
+            LIMIT ?
+        """, (limit,))
+        return cur.fetchall()
+    finally:
+        con.close()
+
+def fetch_top_plus9(limit: int = 10) -> List[Tuple]:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            SELECT user_name, user_id, item_name, COUNT(*) AS cnt
+            FROM upgrades
+            WHERE to_lvl = 9
+            GROUP BY user_id, item_name
+            ORDER BY cnt DESC, user_name ASC
+            LIMIT ?
+        """, (limit,))
+        return cur.fetchall()
+    finally:
+        con.close()
+
+def fetch_recent_upgrades(limit: int = 20) -> List[Tuple]:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            SELECT ts, user_name, user_id, item_name, from_lvl, to_lvl, mode, roll, chance
+            FROM upgrades
+            ORDER BY ts DESC
+            LIMIT ?
+        """, (limit,))
+        return cur.fetchall()
+    finally:
+        con.close()
+
+def get_best_achievement(chat_id: int, user_id: int) -> Optional[Tuple[str, int]]:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            SELECT item_name, level FROM best_achievements
+            WHERE user_id=? AND chat_id=?
+        """, (user_id, chat_id))
+        row = cur.fetchone()
+        return (row[0], int(row[1])) if row else None
+    finally:
+        con.close()
+
+def maybe_update_best(chat_id: int, user_id: int, item_name: str, level: int) -> bool:
+    """Вернёт True, если обновили рекорд."""
+    now = int(time.time())
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            SELECT level FROM best_achievements
+            WHERE user_id=? AND chat_id=?
+        """, (user_id, chat_id))
+        row = cur.fetchone()
+        if row and int(row[0]) >= level:
+            return False
+        # либо нет записи, либо новый рекорд
+        cur.execute("""
+            INSERT INTO best_achievements(user_id, chat_id, item_name, level, ts)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, chat_id) DO UPDATE SET
+                item_name=excluded.item_name,
+                level=excluded.level,
+                ts=excluded.ts
+        """, (user_id, chat_id, item_name, level, now))
+        con.commit()
+        return True
+    finally:
+        con.close()
+
+def fmt_best(chat_id: int, user_id: int) -> str:
+    best = get_best_achievement(chat_id, user_id)
+    if not best:
+        return "🏅 Наилучшее достижение: —"
+    item_name, lvl = best
+    return f"🏅 Наилучшее достижение: +{lvl} {item_name}"
+
+# ---------- АУДИТ: логирование действий пользователей ----------
+def log_user_event(chat_id: int, user_id: int, user_name: str, kind: str, action: str, payload: str = "") -> None:
+    ts = int(time.time())
+    # в БД
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            INSERT INTO audit_events (ts, chat_id, user_id, user_name, kind, action, payload)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (ts, chat_id, user_id, user_name, kind, action, payload or ""))
+        con.commit()
+    finally:
+        con.close()
+    # в NDJSON
+    try:
+        _ensure_log_dir()
+        with open(EVENT_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(_json.dumps({
+                "ts": ts,
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "user_name": user_name,
+                "kind": kind,
+                "action": action,
+                "payload": payload or ""
+            }, ensure_ascii=False) + "\n")
+    except Exception:
+        logging.exception("write event log failed")
+
+def fetch_user_activity(chat_id: int, user_id: int, limit: int = 50) -> List[Tuple]:
+    """
+    Возвращает объединённую ленту событий пользователя: апгрейды, сундуки, нажатия/команды.
+    Результат: список кортежей (ts, src, a, b, c, d, e, f, g)
+      src: 'upgrade' | 'chest' | 'event'
+    """
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute(
+            """
+            SELECT ts, 'upgrade' AS src, item_name, CAST(from_lvl AS TEXT), CAST(to_lvl AS TEXT),
+                   mode, CAST(roll AS TEXT), CAST(chance AS TEXT), NULL AS extra
+            FROM upgrades
+            WHERE chat_id=? AND user_id=?
+
+            UNION ALL
+
+            SELECT ts, 'chest' AS src, reward, NULL, NULL, NULL, NULL, NULL, NULL
+            FROM chest_rewards
+            WHERE chat_id=? AND user_id=?
+
+            UNION ALL
+
+            SELECT ts, 'event' AS src, kind, action, payload, NULL, NULL, NULL, NULL
+            FROM audit_events
+            WHERE chat_id=? AND user_id=?
+
+            ORDER BY ts DESC
+            LIMIT ?
+            """,
+            (chat_id, user_id, chat_id, user_id, chat_id, user_id, limit)
+        )
+        return cur.fetchall()
+    finally:
+        con.close()
+
+# ---------- список/подсчёт игроков ----------
+def _fetch_players(chat_id: int, page: int, page_size: int = 30) -> List[Tuple]:
+    off = max(0, (page - 1) * page_size)
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute(f"""
+            SELECT g.nickname, m.user_id, m.last_seen_ts,
+                   COALESCE((
+                     SELECT COUNT(*)
+                     FROM upgrades u
+                     WHERE u.chat_id = m.chat_id AND u.user_id = m.user_id AND u.to_lvl = 9
+                   ), 0) AS plus9
+            FROM memberships m
+            JOIN players_global g ON g.user_id = m.user_id
+            WHERE m.chat_id = ?
+            ORDER BY m.last_seen_ts DESC
+            LIMIT ? OFFSET ?
+        """, (chat_id, page_size, off))
+        return cur.fetchall()
+    finally:
+        con.close()
+
+def _count_players(chat_id: int) -> int:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT COUNT(*) FROM memberships WHERE chat_id=?", (chat_id,))
+        row = cur.fetchone()
+        return int(row[0] or 0)
+    finally:
+        con.close()
+
+def _fetch_players_all(page: int, page_size: int = 50) -> List[Tuple]:
+    off = max(0, (page - 1) * page_size)
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        # плюс9 считаем по всем чатам сразу
+        cur.execute(f"""
+            SELECT g.nickname, g.user_id, g.last_seen_ts,
+                   COALESCE((
+                     SELECT COUNT(*)
+                     FROM upgrades u
+                     WHERE u.user_id = g.user_id AND u.to_lvl = 9
+                   ), 0) AS plus9
+            FROM players_global g
+            ORDER BY g.last_seen_ts DESC
+            LIMIT ? OFFSET ?
+        """, (page_size, off))
+        return cur.fetchall()
+    finally:
+        con.close()
+
+def _count_players_all() -> int:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT COUNT(*) FROM players_global")
+        row = cur.fetchone()
+        return int(row[0] or 0)
+    finally:
+        con.close()
+
+# ---------- анти-дубли для сообщений ----------
+MSG_CACHE: Dict[Tuple[int, int], Tuple[str, Tuple]] = {}
+
+def _markup_signature(markup: Optional[InlineKeyboardMarkup]) -> Optional[Tuple]:
+    if not markup:
+        return None
+    rows = []
+    for row in markup.inline_keyboard:
+        rows.append(tuple((btn.text, btn.callback_data) for btn in row))
+    return tuple(rows)
+
+# ---------- очередь редактирований на чат ----------
+class _EditTask:
+    __slots__ = ("chat_id", "message_id", "text", "markup")
+    def __init__(self, chat_id: int, message_id: int, text: str, markup: Optional[InlineKeyboardMarkup]):
+        self.chat_id = chat_id
+        self.message_id = message_id
+        self.text = text
+        self.markup = markup
+
+EDIT_QUEUES: Dict[int, asyncio.Queue] = {}
+EDIT_LAST_FOR_MSG: Dict[Tuple[int, int], _EditTask] = {}
+EDIT_WORKERS: Dict[int, asyncio.Task] = {}
+BOT_SINGLETON: Optional[Bot] = None
+
+async def _edit_worker(chat_id: int):
+    queue = EDIT_QUEUES[chat_id]
+    last_at = 0.0
+    while True:
+        task: _EditTask = await queue.get()
+        key = (task.chat_id, task.message_id)
+
+        if EDIT_DEBOUNCE_MS > 0:
+            await asyncio.sleep(EDIT_DEBOUNCE_MS / 1000.0)
+        latest = EDIT_LAST_FOR_MSG.get(key)
+        if latest is not None and latest is not task:
+            queue.task_done()
+            continue
+
+        now = asyncio.get_running_loop().time()
+        wait = max(0.0, last_at + EDIT_RATE_SECONDS - now)
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+        try:
+            cached = MSG_CACHE.get((chat_id, task.message_id))
+            text_same = cached and cached[0] == task.text
+            if text_same:
+                await BOT_SINGLETON.edit_message_reply_markup(
+                    chat_id=chat_id,
+                    message_id=task.message_id,
+                    reply_markup=task.markup
+                )
+                MSG_CACHE[(chat_id, task.message_id)] = (cached[0], _markup_signature(task.markup))
+            else:
+                await BOT_SINGLETON.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=task.message_id,
+                    text=task.text,
+                    reply_markup=task.markup
+                )
+                MSG_CACHE[(chat_id, task.message_id)] = (task.text, _markup_signature(task.markup))
+            last_at = asyncio.get_running_loop().time()
+
+        except TelegramRetryAfter as e:
+            if FLOOD_FALLBACK and e.retry_after >= RETRY_THRESHOLD:
+                try:
+                    await BOT_SINGLETON.send_message(chat_id, "Сильный поток действий. Обновлю панель чуть позже.")
+                except Exception:
+                    pass
+                await asyncio.sleep(e.retry_after + 0.5)
+                queue.put_nowait(task)
+            else:
+                await asyncio.sleep(e.retry_after + 0.2)
+                queue.put_nowait(task)
+
+        except TelegramBadRequest as e:
+            txt = str(e).lower()
+            if "message is not modified" in txt:
+                pass
+            elif "message to edit not found" in txt:
+                MSG_CACHE.pop((chat_id, task.message_id), None)
+            else:
+                logging.exception("edit failed: %s", e)
+
+        except Exception as e:
+            logging.exception("edit worker error: %s", e)
+
+        finally:
+            if EDIT_LAST_FOR_MSG.get(key) is task:
+                EDIT_LAST_FOR_MSG.pop(key, None)
+            queue.task_done()
+
+def _ensure_worker(chat_id: int):
+    if chat_id not in EDIT_QUEUES:
+        EDIT_QUEUES[chat_id] = asyncio.Queue()
+    if chat_id not in EDIT_WORKERS:
+        EDIT_WORKERS[chat_id] = asyncio.create_task(_edit_worker(chat_id))
+
+async def schedule_edit(message, *, text: str, reply_markup: Optional[InlineKeyboardMarkup]):
+    chat_id = message.chat.id
+    msg_id = message.message_id
+    _ensure_worker(chat_id)
+    t = _EditTask(chat_id, msg_id, text, reply_markup)
+    EDIT_LAST_FOR_MSG[(chat_id, msg_id)] = t
+    await EDIT_QUEUES[chat_id].put(t)
+
+async def set_busy_ui(message: Message, owner_id: int, user_name: str, u: UserState):
+    # Не трогаем панель, чтобы не дёргать UI. Тост уже шлём через safe_answer выше.
+    return
+
+# --- локи и кулдаун ---
+USER_LOCKS: Dict[Tuple[int, int], asyncio.Lock] = {}
+def get_lock(chat_id: int, user_id: int) -> asyncio.Lock:
+    key = (chat_id, user_id)
+    lock = USER_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        USER_LOCKS[key] = lock
+    return lock
+
+USER_COOLDOWN_AT: Dict[Tuple[int, int], float] = {}
+
+def _cooldown_ok(chat_id: int, user_id: int) -> bool:
+    now = asyncio.get_running_loop().time()
+    last = USER_COOLDOWN_AT.get((chat_id, user_id), 0.0)
+    if now - last < USER_COOLDOWN_SEC:
+        return False
+    USER_COOLDOWN_AT[(chat_id, user_id)] = now
+    return True
+
+# --- быстрый и безопасный ответ на callback ---
+async def safe_answer(cq: CallbackQuery, text: str, *, show_alert: bool = False):
+    try:
+        await cq.answer(text, show_alert=show_alert)
+    except TelegramBadRequest as e:
+        if "query is too old" in str(e).lower() or "invalid" in str(e).lower():
+            return
+        raise
+
+# ---------- UI ----------
+def fmt_state(u: UserState) -> str:
+    if u.item is None:
+        return "Предмет не создан. Выбери, что сделать."
+    if not u.item.alive:
+        return f"{u.item.name} сломалась. Выбери новый предмет."
+    return f"{u.item.name} +{u.item.level}"
+
+def fmt_stats(u: UserState) -> str:
+    s = u.stats
+    inv = f"Инвентарь: {len(u.inventory)}/{u.inv_capacity}"
+    return f"Попыток {s.attempts} • Успехов {s.success} • Поломок {s.broken} • {inv}"
+
+def item_label(it: ItemState) -> str:
+    return f"{it.name} +{it.level}" + ("" if it.alive else " (слом.)")
+
+def kb_create_menu(owner_id: int) -> InlineKeyboardMarkup:
+    rows = []
+    cats = list(CATEGORIES.keys())
+    for i, cat in enumerate(cats):
+        rows.append([InlineKeyboardButton(text=cat, callback_data=f"u:{owner_id}:crcat:{i}")])
+    rows.append([InlineKeyboardButton(text="📦 Инвентарь", callback_data=f"u:{owner_id}:inv:open:0")])
+    rows.append([InlineKeyboardButton(text="Статус", callback_data=f"u:{owner_id}:st")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
+    cats = list(CATEGORIES.keys())
+    cat_index = max(0, min(cat_index, len(cats) - 1))
+    items = CATEGORIES[cats[cat_index]]
+
+    def code_for(name: str) -> str:
+        if name == HALBERD:          return "h"
+        if name == ARMOR:            return "a"
+        if name == WINGS:            return "w"
+        if name == HELMET:           return "helmet"
+        if name == BOOTS:            return "boots"
+        if name == GLOVES:           return "gloves"
+        if name == TWO_HANDED_SWORD: return "ts"
+        if name == SHIELD:           return "shield"
+        if name == ELF_BOW:          return "bow"
+        if name == HELL_KATARS:      return "katars"
+        if name == ELF_SWORD:        return "esword"
+        if name == DAMASCUS_HALBERD: return "dhal"
+        if name == JAMADHARS:        return "jam"
+        if name == IFRIT_SWORD:      return "ifrit"
+        if name == ORB_SUMMONER:     return "orb"
+        return "x"
+
+    rows = []
+    for it in items:
+        lvl = initial_level_for(it)
+        rows.append([
+            InlineKeyboardButton(
+                text=f"Создать {it} +{lvl}",
+                callback_data=f"u:{owner_id}:cr:{code_for(it)}"
+            )
+        ])
+    rows.append([InlineKeyboardButton(text="⬅ К разделам", callback_data=f"u:{owner_id}:choose")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
+    rows = []
+    if u.item and u.item.alive and u.item.level < MAX_LEVEL:
+        rows.append([
+            InlineKeyboardButton(text="⚪ Улучшить",          callback_data=f"u:{owner_id}:up:n"),
+            InlineKeyboardButton(text="🟡 Улучшить (благая)", callback_data=f"u:{owner_id}:up:b"),
+        ])
+        rows.append([InlineKeyboardButton(text="💾 Сохранить в инвентарь", callback_data=f"u:{owner_id}:inv:stash")])
+
+    if u.item:
+        # общие кнопки при наличии предмета (живого или сломанного)
+        rows.append([InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")])
+        rows.append([InlineKeyboardButton(
+            text=f"📦 Инвентарь ({len(u.inventory)}/{u.inv_capacity})",
+            callback_data=f"u:{owner_id}:inv:open:0"
+        )])
+        rows.append([InlineKeyboardButton(text="🧰 Экипировка", callback_data=f"u:{owner_id}:gear:open")])
+        rows.append([InlineKeyboardButton(text="Статус", callback_data=f"u:{owner_id}:st")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+    else:
+        # когда предмета нет — показываем меню создания
+        return kb_create_menu(owner_id)
+
+def kb_busy(owner_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⏳ Обработка…", callback_data=f"u:{owner_id}:busy")]])
+
+INV_PAGE_SIZE = 5
+
+def inventory_text(u: UserState, page: int) -> str:
+    keys = u.stacks.get(GOLDEN_KEY, 0)
+    chests = u.stacks.get(GOLDEN_CHEST, 0)
+    header = [f"Инвентарь {len(u.inventory)}/{u.inv_capacity}",
+              f"🔑 {GOLDEN_KEY}: {keys}",
+              f"🎁 {GOLDEN_CHEST}: {chests}",
+              f"(стр. {page+1}/{(len(u.inventory)-1)//INV_PAGE_SIZE+1 if u.inventory else 1})"]
+    if not u.inventory:
+        return "\n".join(header + ["Слоты пусты."])
+    start = page * INV_PAGE_SIZE
+    end = min(start + INV_PAGE_SIZE, len(u.inventory))
+    lines = header[:]
+    for idx in range(start, end):
+        it = u.inventory[idx]
+        lines.append(f"{idx+1}. {item_label(it)}")
+    return "\n".join(lines)
+
+def kb_inventory(owner_id: int, u: UserState, page: int) -> InlineKeyboardMarkup:
+    rows = []
+    total = len(u.inventory)
+    start = page * INV_PAGE_SIZE
+    end = min(start + INV_PAGE_SIZE, total)
+
+    for idx in range(start, end):
+        n = idx + 1
+        rows.append([
+            InlineKeyboardButton(text=f"Взять #{n}",   callback_data=f"u:{owner_id}:inv:take:{idx}"),
+            InlineKeyboardButton(text=f"Надеть #{n}",  callback_data=f"u:{owner_id}:inv:equip:{idx}:{page}"),
+            InlineKeyboardButton(text=f"Удалить #{n}", callback_data=f"u:{owner_id}:inv:dropask:{idx}:{page}"),
+        ])
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="« Назад", callback_data=f"u:{owner_id}:inv:open:{page-1}"))
+    if end < total:
+        nav.append(InlineKeyboardButton(text="Вперёд »", callback_data=f"u:{owner_id}:inv:open:{page+1}"))
+    if nav:
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton(text="🎁 Открыть Золотой сундук", callback_data=f"u:{owner_id}:chest:open")])
+
+    rows.append([InlineKeyboardButton(text="⬅ Вернуться к панели", callback_data=f"u:{owner_id}:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def kb_item_confirm_drop(owner_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Удалить", callback_data=f"u:{owner_id}:item:drop"),
+            InlineKeyboardButton(text="↩︎ Отмена",  callback_data=f"u:{owner_id}:back"),
+        ]
+    ])
+
+def kb_inventory_confirm_drop(owner_id: int, idx: int, page: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Удалить", callback_data=f"u:{owner_id}:inv:drop:{idx}:{page}"),
+            InlineKeyboardButton(text="↩︎ Отмена",  callback_data=f"u:{owner_id}:inv:open:{page}"),
+        ]
+    ])
+
+def kb_broken(owner_id: int) -> InlineKeyboardMarkup:
+    # Появляется после неудачной проточки
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✨ Получить новый", callback_data=f"u:{owner_id}:getnew")],
+        [InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")],
+        [InlineKeyboardButton(text="📦 Инвентарь", callback_data=f"u:{owner_id}:inv:open:0")],
+        [InlineKeyboardButton(text="Статус", callback_data=f"u:{owner_id}:st")],
+    ])
+
+
+def kb_equipment(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
+    names = {
+        SLOT_WEAPON: "Оружие",
+        SLOT_HELMET: "Шлем",
+        SLOT_GLOVES: "Перчатки",
+        SLOT_BOOTS:  "Сапоги",
+        SLOT_CLOAK:  "Плащ",
+        SLOT_ARMOR:  "Доспех",
+        SLOT_GEAR:   "Снаряжение",
+    }
+    rows = []
+    for slot in ALL_SLOTS:
+        it = u.equipment.get(slot)
+        label = f"{names[slot]}: {item_label(it)}" if it else f"{names[slot]}: —"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"u:{owner_id}:gear:noop")])
+        if it:
+            rows.append([InlineKeyboardButton(text=f"Снять ({names[slot]})", callback_data=f"u:{owner_id}:gear:unequip:{slot}")])
+    rows.append([InlineKeyboardButton(text="⬅ Вернуться к панели", callback_data=f"u:{owner_id}:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def equip_from_inventory(u: UserState, inv_idx: int) -> Tuple[bool, str]:
+    if inv_idx < 0 or inv_idx >= len(u.inventory):
+        return False, "Нет такого слота в инвентаре"
+    it = u.inventory[inv_idx]
+    if not it.alive:
+        return False, "Предмет сломан — его нельзя надеть"
+    slot = slot_for_item(it.name)
+    if not slot:
+        return False, "Этот предмет нельзя надеть"
+
+    cur = u.equipment.get(slot)
+    need_space = 1 if cur else 0
+    if len(u.inventory) - 1 + need_space > u.inv_capacity:
+        return False, "Нет места в инвентаре для замены"
+
+    chosen = u.inventory.pop(inv_idx)
+    if cur:
+        u.inventory.append(cur)
+    u.equipment[slot] = chosen
+    return True, f"Надето: {item_label(chosen)}"
+
+def unequip_to_inventory(u: UserState, slot: str) -> Tuple[bool, str]:
+    if slot not in ALL_SLOTS:
+        return False, "Неизвестный слот"
+    cur = u.equipment.get(slot)
+    if not cur:
+        return False, "В этом слоте ничего нет"
+    if len(u.inventory) >= u.inv_capacity:
+        return False, "Инвентарь полон"
+    u.inventory.append(cur)
+    u.equipment[slot] = None
+    return True, f"Снято: {item_label(cur)}"
+
+def _equipment_summary(u: UserState) -> str:
+    names = {
+        SLOT_WEAPON: "Оружие",
+        SLOT_HELMET: "Шлем",
+        SLOT_GLOVES: "Перчатки",
+        SLOT_BOOTS:  "Сапоги",
+        SLOT_CLOAK:  "Плащ",
+        SLOT_ARMOR:  "Доспех",
+        SLOT_GEAR:   "Снаряжение",
+    }
+    lines = []
+    for slot in ALL_SLOTS:
+        it = u.equipment.get(slot)
+        if it:
+            lines.append(f"{names[slot]}: {item_label(it)}")
+        else:
+            lines.append(f"{names[slot]}: —")
+    return "\n".join(lines)
+
+def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None) -> str:
+    core = f"Игрок: {user_name}\n{fmt_state(u)}\n{fmt_stats(u)}"
+    eq = _equipment_summary(u)
+    if best_text:
+        return f"{core}\n{best_text}\n\nЭкипировка:\n{eq}"
+    return f"{core}\n\nЭкипировка:\n{eq}"
+
+# ---------- router ----------
+router = Router()
+
+@router.message(CommandStart())
+@router.message(Command("start"))
+async def start(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/start", m.text or "")
+    # быстрый минимальный ответ, чтобы пользователь точно увидел реакцию
+    if m.chat.type in {ChatType.PRIVATE}:
+        await m.answer(
+            "Симулятор заточки R2 Online.\n"
+            "Команды:\n"
+            "/forge — открыть панель\n"
+            "/create — выбор предмета\n"
+            "/status — твой статус\n"
+            "/nick НИК — установить ник\n"
+            "/help — помощь\n\n"
+            "Кнопки: ⚪ обычная точка, 🟡 благая точка. Инвентарь на 25 слотов."
+        )
+        return
+    await cmd_forge(m)
+
+@router.message(Command("help"))
+async def cmd_help(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/help", m.text or "")
+    await m.reply(
+        "Команды:\n"
+        "/forge — открыть твою панель с кнопками\n"
+        "/create — выбрать предмет и создать\n"
+        "/status — показать твой статус\n"
+        "/nick НИК — установить или сменить ник\n"
+        "/help — эта подсказка\n\n"
+        "Ачивки: отдельное сообщение при +7, +8, +9.\n"
+        "Инвентарь: 25 слотов, можно сохранить предмет и вернуться позже.\n"
+        "Разделы: Оружия, Доспехи, Снаряжение, Плащи, Шлемы, Сапоги, Перчатки.\n"
+        "Сундуки и ключи: 🔑 Золотой ключ и 🎁 Золотой сундук могут выпадать после точки или слома. "
+        "Сундук открывается при наличии ключа.\n"
+    )
+
+# Глобальный лог ошибок, чтобы видеть падения хэндлеров
+@router.errors()
+async def on_error(event: ErrorEvent):
+    try:
+        log.exception("Unhandled error in handler", exc_info=event.exception)
+        if isinstance(event.update.message, Message):
+            await event.update.message.reply("Упс. Ошибка обработчика. Я уже пишу в логи.")
+        elif isinstance(event.update.callback_query, CallbackQuery):
+            try:
+                await event.update.callback_query.answer("Ошибка обработчика. Сообщение записано в логи.", show_alert=True)
+            except Exception:
+                pass
+    except Exception:
+        # на всякий случай ещё один сейф-нет
+        pass
+
+@router.message(Command("nick"))
+async def cmd_nick(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/nick", m.text or "")
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        current = get_nickname(m.chat.id, m.from_user.id) or "(ещё не задан)"
+        await m.reply(
+            "Какой ник ставим?\n"
+            "Формат: /nick твой_ник\n"
+            f"Текущий ник: {current}\n"
+            f"Ограничения: {NICK_MIN}..{NICK_MAX} символов, буквы/цифры/подчёркивания/дефисы."
+        )
+        return
+    nick = parts[1].strip()
+    err = set_nickname(m.chat.id, m.from_user.id, nick)
+    if err:
+        await m.reply(f"Не вышло: {err}")
+        return
+    await m.reply(f"Готово. Твой ник: {nick}")
+
+@router.message(Command("forge"))
+async def cmd_forge(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/forge", m.text or "")
+    u = load_user_state(m.chat.id, m.from_user.id)
+    owner = m.from_user.id
+    markup = kb_main(owner, u) if u.item else kb_create_menu(owner)
+    name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
+    best = fmt_best(m.chat.id, owner)
+    await m.reply(panel_text(name, u, best_text=best), reply_markup=markup)
+
+@router.message(Command("create"))
+async def cmd_create(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/create", m.text or "")
+    await m.reply("Выбери раздел:", reply_markup=kb_create_menu(m.from_user.id))
+
+@router.message(Command("status"))
+async def cmd_status(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/status", m.text or "")
+    u = load_user_state(m.chat.id, m.from_user.id)
+    markup = kb_main(m.from_user.id, u) if u.item else kb_create_menu(m.from_user.id)
+    name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
+    best = fmt_best(m.chat.id, m.from_user.id)
+    await m.reply(panel_text(name, u, best_text=best), reply_markup=markup)
+
+def _fmt_ts(ts: int) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+@router.message(Command("admin"))
+async def cmd_admin(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/admin", m.text or "")
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+
+    try:
+        # Санируем чат: вдруг когда-то ставили BotCommandScopeChat с админками
+        from aiogram.types import BotCommandScopeChat
+        langs = [None, "ru", "en", "uk"]
+        for lang in langs:
+            try:
+                await BOT_SINGLETON.delete_my_commands(
+                    scope=BotCommandScopeChat(chat_id=m.chat.id),
+                    language_code=lang
+                )
+            except Exception:
+                pass
+
+        admin_cmds = [
+            BotCommand(command="ahall", description="Последние успехи +7..+9"),
+            BotCommand(command="atop9", description="Топ по +9"),
+            BotCommand(command="arecentup", description="Последние удачные апы"),
+            BotCommand(command="achest", description="Лента открытий сундуков"),
+            BotCommand(command="players", description="Игроки этого чата"),
+            BotCommand(command="players_all", description="Игроки глобально"),
+            BotCommand(command="grant", description="Выдать предмет/стаки"),
+            BotCommand(command="ulog", description="Логи игрока"),
+        ]
+        full_for_admin = [
+            BotCommand(command="forge", description="Открыть панель"),
+            BotCommand(command="create", description="Выбрать и создать предмет"),
+            BotCommand(command="status", description="Показать мой статус"),
+            BotCommand(command="nick", description="Установить ник"),
+            BotCommand(command="help", description="Помощь"),
+        ] + admin_cmds
+
+        # В группах — персональный scope на участника. В личке — Chat (чат один на один).
+        if m.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+            scope = BotCommandScopeChatMember(chat_id=m.chat.id, user_id=m.from_user.id)
+        else:
+            scope = BotCommandScopeChat(chat_id=m.chat.id)
+
+        # Сбрасываем персональный scope перед установкой (на случай прошлых заходов)
+        try:
+            await BOT_SINGLETON.set_my_commands([], scope=scope)
+        except Exception:
+            pass
+
+        await BOT_SINGLETON.set_my_commands(full_for_admin, scope=scope)
+
+    except Exception as e:
+        try:
+            await m.reply(f"Предупреждение: не удалось настроить персональное меню админа: {e}")
+        except Exception:
+            pass
+
+    await m.reply(
+        "Админ-панель:\n"
+        "• /ahall — последние успехи +7..+9\n"
+        "• /atop9 — топ по +9\n"
+        "• /arecentup — последние удачные апы (все уровни)\n"
+        "• /achest — последние открытия Золотого сундука\n"
+        "• /players [page] — игроки этого чата\n"
+        "• /players_all [page] — все игроки (глобально)\n"
+        "• /grant <user_id> <code> <value> — выдать предмет/стэки\n"
+        "• /ulog <user_id> [limit] — лента действий и нажатий\n"
+        f"Логи: {LOG_FILE}\n"
+        f"События: {EVENT_LOG_FILE}"
+    )
+
+# --- АДМИН: последние апы/сундуки/статистика ---
+
+@router.message(Command("ahall"))
+async def cmd_ahall(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    rows = fetch_recent_plus7plus(limit=30)
+    if not rows:
+        await m.reply("Пусто.")
+        return
+    lines = ["🏆 Последние успехи +7..+9:"]
+    for ts, user_name, user_id, item_name, fr, to in rows:
+        lines.append(f"{_fmt_ts(ts)} — {user_name} (id:{user_id}) → {item_name} +{fr}→+{to}")
+    await m.reply("\n".join(lines))
+
+
+@router.message(Command("atop9"))
+async def cmd_atop9(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    rows = fetch_top_plus9(limit=20)
+    if not rows:
+        await m.reply("Пока нет +9.")
+        return
+    lines = ["🏆 Топ по +9:"]
+    for user_name, user_id, item_name, cnt in rows:
+        lines.append(f"{user_name} (id:{user_id}) — {item_name}: ×{cnt}")
+    await m.reply("\n".join(lines))
+
+@router.message(Command("achest"))
+async def cmd_achest(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    rows = fetch_recent_chest_rewards(limit=30)
+    if not rows:
+        await m.reply("Пока нет открытий сундука.")
+        return
+    lines = ["🎁 Последние открытия Золотого сундука:"]
+    for ts, user_name, user_id, reward in rows:
+        lines.append(f"{_fmt_ts(ts)} — {user_name} (id:{user_id}) → {reward}")
+    await m.reply("\n".join(lines))
+
+@router.message(Command("arecentup"))
+async def cmd_arecentup(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    rows = fetch_recent_upgrades(limit=30)
+    if not rows:
+        await m.reply("Пусто.")
+        return
+    lines = ["📝 Последние удачные апы:"]
+    for ts, user_name, user_id, item_name, fr, to, mode, roll, chance in rows:
+        mode_ru = "благая" if mode == "blessed" else "обычный"
+        lines.append(f"{_fmt_ts(ts)} — {user_name} (id:{user_id}) → {item_name} +{fr}→+{to} | {mode_ru}, шанс {chance}%, бросок {roll}")
+    await m.reply("\n".join(lines))
+
+@router.message(Command("players"))
+async def cmd_players(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    page = 1
+    try:
+        parts = (m.text or "").split()
+        if len(parts) >= 2:
+            page = max(1, int(parts[1]))
+    except Exception:
+        page = 1
+    total = _count_players(m.chat.id)
+    rows = _fetch_players(m.chat.id, page)
+    if not rows:
+        await m.reply("Игроков пока нет.")
+        return
+    max_page = max(1, (total + 29) // 30)
+    lines = [f"👥 Игроки (страница {page}/{max_page}, всего {total}):"]
+    i0 = (page - 1) * 30
+    for idx, (nick, uid, seen, p9) in enumerate(rows, start=1):
+        when = _fmt_ts(seen)
+        tail = f" +9×{p9}" if p9 else ""
+        lines.append(f"{i0+idx}. {nick} — id:{uid} • {when}{tail}")
+    await m.reply("\n".join(lines))
+
+@router.message(Command("players_all"))
+async def cmd_players_all(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    page = 1
+    try:
+        parts = (m.text or "").split()
+        if len(parts) >= 2:
+            page = max(1, int(parts[1]))
+    except Exception:
+        page = 1
+    total = _count_players_all()
+    rows = _fetch_players_all(page)
+    if not rows:
+        await m.reply("Глобальных игроков пока нет.")
+        return
+    max_page = max(1, (total + 49) // 50)
+    lines = [f"🌐 Игроки глобально (страница {page}/{max_page}, всего {total}):"]
+    i0 = (page - 1) * 50
+    for idx, (nick, uid, seen, p9) in enumerate(rows, start=1):
+        when = _fmt_ts(seen)
+        tail = f" +9×{p9}" if p9 else ""
+        lines.append(f"{i0+idx}. {nick} — id:{uid} • {when}{tail}")
+    await m.reply("\n".join(lines))
+
+# ---------- АДМИН: выдача экипировки/стэков ----------
+GRANT_CODES = {
+    # экипировка
+    "h":       ("equip", HALBERD),
+    "a":       ("equip", ARMOR),
+    "w":       ("equip", WINGS),
+    "helmet":  ("equip", HELMET),
+    "boots":   ("equip", BOOTS),
+    "gloves":  ("equip", GLOVES),
+    "ts":      ("equip", TWO_HANDED_SWORD),
+    "shield":  ("equip", SHIELD),
+    "bow":     ("equip", ELF_BOW),
+    "katars":  ("equip", HELL_KATARS),
+    "esword":  ("equip", ELF_SWORD),
+    "dhal":    ("equip", DAMASCUS_HALBERD),
+    "jam":     ("equip", JAMADHARS),
+    "ifrit":   ("equip", IFRIT_SWORD),
+    "orb":     ("equip", ORB_SUMMONER),
+
+    # стэковые предметы
+    "key":     ("stack", GOLDEN_KEY),
+    "chest":   ("stack", GOLDEN_CHEST),
+}
+
+def grant_to_user(chat_id: int, user_id: int, kind: str, name: str, amount: int) -> Tuple[bool, str]:
+    """
+    kind: 'equip' → кладём предмет в инвентарь с уровнем = amount
+          'stack' → увеличиваем счётчик стака на amount
+    """
+    u = load_user_state(chat_id, user_id)
+
+    if kind == "equip":
+        if len(u.inventory) >= u.inv_capacity:
+            return False, "Инвентарь игрока полон"
+        lvl = max(0, min(MAX_LEVEL, int(amount)))
+        u.inventory.append(ItemState(name=name, level=lvl, alive=True))
+        save_user_state(chat_id, user_id)
+        return True, f"Выдано: {name} +{lvl} (в инвентарь)"
+
+    elif kind == "stack":
+        cnt = max(1, int(amount))
+        u.stacks[name] = u.stacks.get(name, 0) + cnt
+        save_user_state(chat_id, user_id)
+        return True, f"Выдано: {name} ×{cnt}"
+
+    return False, "Неизвестный тип выдачи"
+
+@router.message(Command("grant"))
+async def cmd_grant(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/grant", m.text or "")
+    parts = (m.text or "").split()
+    # Формат: /grant <user_id> <code> <value>
+    # equip: value = уровень (0..9)
+    # stack: value = количество (>=1)
+    if len(parts) < 4:
+        usage = (
+            "Использование:\n"
+            "/grant <user_id> <code> <value>\n\n"
+            "Коды экипировки: h, a, w, helmet, boots, gloves, ts, shield, bow, katars, esword, dhal, jam, ifrit, orb\n"
+            "Стэки: key, chest\n"
+            "Примеры:\n"
+            "/grant 123456789 h 5        — выдать Железную алебарду +5\n"
+            "/grant 123456789 key 3      — выдать 3 Золотых ключа\n"
+        )
+        await m.reply(usage)
+        return
+
+    try:
+        target_uid = int(parts[1])
+    except ValueError:
+        await m.reply("user_id должен быть числом")
+        return
+
+    code = parts[2].lower().strip()
+    try:
+        value = int(parts[3])
+    except ValueError:
+        await m.reply("value должен быть числом")
+        return
+
+    if code not in GRANT_CODES:
+        await m.reply("Неизвестный code. Посмотрите список в помощи команды /grant")
+        return
+
+    kind, item_name = GRANT_CODES[code]
+
+    # убедимся, что у целевого игрока есть запись о присутствии в этом чате
+    ensure_player(m.chat.id, target_uid, f"user{target_uid}")
+
+    ok, msg = grant_to_user(m.chat.id, target_uid, kind, item_name, value)
+    await m.reply(msg if ok else f"Не удалось: {msg}")
+
+# ---------- АДМИН: просмотр логов игрока ----------
+@router.message(Command("ulog"))
+async def cmd_ulog(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/ulog", m.text or "")
+
+    parts = (m.text or "").split()
+    if len(parts) < 2:
+        await m.reply("Использование: /ulog <user_id> [limit]\nНапр.: /ulog 123456789 50")
+        return
+    try:
+        target_uid = int(parts[1])
+    except ValueError:
+        await m.reply("user_id должен быть числом")
+        return
+    limit = 50
+    if len(parts) >= 3:
+        try:
+            limit = max(1, min(200, int(parts[2])))
+        except Exception:
+            pass
+
+    rows = fetch_user_activity(m.chat.id, target_uid, limit=limit)
+    if not rows:
+        await m.reply("Событий не найдено.")
+        return
+
+    lines = [f"🧾 Лента действий пользователя id:{target_uid} (последние {len(rows)}):"]
+    for ts, src, a, b, c, d, e, f, g in rows:
+        when = _fmt_ts(ts)
+        if src == "upgrade":
+            item_name = a or "?"
+            fr = b or "?"
+            to = c or "?"
+            mode = d or "?"
+            roll = e or "?"
+            chance = f or "?"
+            lines.append(f"{when} ✅ {item_name} +{fr}→+{to} | {('благая' if mode=='blessed' else 'обычный')} · бросок {roll}/100, шанс {chance}%")
+        elif src == "chest":
+            reward = a or "?"
+            lines.append(f"{when} 🎁 Открыт сундук → {reward}")
+        else:  # event
+            kind = a or "event"
+            action = (b or "").strip()
+            payload = (c or "").strip()
+            if len(payload) > 120:
+                payload = payload[:117] + "…"
+            badge = "🕹" if kind == "callback" else "⌨️"
+            lines.append(f"{when} {badge} [{kind}] {action} · {payload}")
+
+    # Телеграм ограничивает длину — отправим порциями по ~3500 символов
+    chunk = []
+    total_len = 0
+    for line in lines:
+        if total_len + len(line) + 1 > 3500:
+            await m.reply("\n".join(chunk))
+            chunk = []
+            total_len = 0
+        chunk.append(line)
+        total_len += len(line) + 1
+    if chunk:
+        await m.reply("\n".join(chunk))
+
+# ---------- callbacks ----------
+@router.callback_query(F.data.startswith("u:"))
+async def callbacks(cq: CallbackQuery):
+    parts = cq.data.split(":")
+    if len(parts) < 3 or parts[0] != "u":
+        await safe_answer(cq, "Непонятная кнопка", show_alert=True)
+        return
+
+    owner_id = int(parts[1])
+    action = parts[2]
+    mode = parts[3] if len(parts) >= 4 else None
+
+    chat_id = cq.message.chat.id
+    user_id = cq.from_user.id
+    ensure_player(chat_id, user_id, cq.from_user.full_name)
+    name = display_name(chat_id, user_id, cq.from_user.full_name)
+
+    # логируем сам факт нажатия
+    log_user_event(chat_id, user_id, name, "callback", action, cq.data)
+
+    u = load_user_state(chat_id, owner_id)
+
+    if user_id != owner_id:
+        await safe_answer(cq, "Это не твоя панель", show_alert=True)
+        return
+
+    if not _cooldown_ok(chat_id, user_id):
+        await safe_answer(cq, "Слишком часто, подожди мгновение…")
+        return
+
+    if u.busy and action not in ("busy", "st"):
+        await safe_answer(cq, "Подождите, идёт обработка…")
+        return
+    if action == "busy":
+        await safe_answer(cq, "Подождите, идёт обработка…")
+        return
+
+    if action == "back":
+        await schedule_edit(
+            cq.message,
+            text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+            reply_markup=kb_main(owner_id, u) if u.item else kb_create_menu(owner_id),
+        )
+        await safe_answer(cq, "Панель")
+        return
+
+    if action == "choose":
+        await safe_answer(cq, "Выбор предмета")
+        await schedule_edit(
+            cq.message,
+            text="Выбери раздел:",
+            reply_markup=kb_create_menu(owner_id),
+        )
+        return
+
+    if action == "getnew":
+        # Выдать такой же предмет, который был выбран до неудачной проточки
+        if not u.item:
+            await safe_answer(cq, "Предмет не выбран. Выбери предмет в меню.", show_alert=True)
+            await schedule_edit(
+                cq.message,
+                text="Выбери раздел:",
+                reply_markup=kb_create_menu(owner_id),
+            )
+            return
+
+        prev_name = u.item.name  # даже если сломан, имя есть
+        base_lvl = initial_level_for(prev_name)
+
+        u.busy = True
+        try:
+            await safe_answer(cq, "Выдаю новый…")
+            # просто заменяем текущий предмет на новый базового уровня
+            u.item = ItemState(name=prev_name, level=base_lvl, alive=True)
+            u.stats.attempts += 1  # как и при обычном создании
+            save_user_state(chat_id, owner_id)
+
+            await schedule_edit(
+                cq.message,
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                reply_markup=kb_main(owner_id, u),
+            )
+        finally:
+            u.busy = False
+        return
+
+
+    if action == "crcat":
+        try:
+            cat_index = int(parts[3])
+        except Exception:
+            cat_index = 0
+        await safe_answer(cq, "Раздел")
+        await schedule_edit(
+            cq.message,
+            text="Выбери предмет:",
+            reply_markup=kb_create_category(owner_id, cat_index),
+        )
+        return
+
+    if action == "cr":
+        if mode not in ("h","a","w","helmet","boots","gloves",
+                        "ts","shield","bow","katars","esword",
+                        "dhal","jam","ifrit", "orb"):
+            await safe_answer(cq, "Выбери из списка", show_alert=True)
+            return
+
+        if   mode == "h":       item_name = HALBERD
+        elif mode == "a":       item_name = ARMOR
+        elif mode == "w":       item_name = WINGS
+        elif mode == "helmet":  item_name = HELMET
+        elif mode == "boots":   item_name = BOOTS
+        elif mode == "gloves":  item_name = GLOVES
+        elif mode == "ts":      item_name = TWO_HANDED_SWORD
+        elif mode == "shield":  item_name = SHIELD
+        elif mode == "bow":     item_name = ELF_BOW
+        elif mode == "katars":  item_name = HELL_KATARS
+        elif mode == "esword":  item_name = ELF_SWORD
+        elif mode == "dhal":    item_name = DAMASCUS_HALBERD
+        elif mode == "jam":     item_name = JAMADHARS
+        elif mode == "ifrit":   item_name = IFRIT_SWORD
+        elif mode == "orb":     item_name = ORB_SUMMONER
+        else:                   item_name = HALBERD
+
+        u.busy = True
+        try:
+            await safe_answer(cq, "Обрабатываю…")
+            await set_busy_ui(cq.message, owner_id, name, u)
+            u.item = ItemState(name=item_name, level=initial_level_for(item_name), alive=True)
+            u.stats.attempts += 1
+            save_user_state(chat_id, owner_id)
+            await schedule_edit(
+                cq.message,
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                reply_markup=kb_main(owner_id, u),
+            )
+        finally:
+            u.busy = False
+        return
+
+    if action == "st":
+        text = panel_text(name, u, best_text=fmt_best(chat_id, owner_id))
+        markup = kb_main(owner_id, u) if u.item else kb_create_menu(owner_id)
+        key_msg = (cq.message.chat.id, cq.message.message_id)
+        if MSG_CACHE.get(key_msg) == (text, _markup_signature(markup)):
+            await safe_answer(cq, "Статус актуален")
+            return
+        await safe_answer(cq, "Обновляю…")
+        await schedule_edit(cq.message, text=text, reply_markup=markup)
+        return
+
+    if action == "item":
+        sub = mode  # dropask | drop
+        if sub == "dropask":
+            if not (u.item and u.item.alive):
+                await safe_answer(cq, "Удалять нечего", show_alert=True)
+                return
+            # показываем подтверждение в ЭТОМ ЖЕ сообщении
+            text = (f"Удалить текущий предмет: {u.item.name} +{u.item.level}?\n\n"
+                    f"{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}")
+            await schedule_edit(
+                cq.message,
+                text=text,
+                reply_markup=kb_item_confirm_drop(owner_id),
+            )
+            await safe_answer(cq, "Подтвердите удаление…")
+            return
+
+        if sub == "drop":
+            if not u.item:
+                await safe_answer(cq, "Предмет уже удалён", show_alert=True)
+                return
+            removed = u.item
+            u.item = None
+            save_user_state(chat_id, owner_id)
+            await schedule_edit(
+                cq.message,
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                reply_markup=kb_create_menu(owner_id),  # вернулись к меню выбора
+            )
+            await safe_answer(cq, f"Удалено: {removed.name} +{removed.level}")
+            return
+
+    if action == "inv":
+        inv_action = mode  # stash | open | take | drop | equip
+
+        if inv_action == "stash":
+            if u.item is None:
+                await safe_answer(cq, "Сохранять нечего", show_alert=True)
+                return
+            if len(u.inventory) >= u.inv_capacity:
+                await safe_answer(cq, "Инвентарь полон", show_alert=True)
+                return
+
+            u.busy = True
+            try:
+                await safe_answer(cq, "Обрабатываю…")
+                await set_busy_ui(cq.message, owner_id, name, u)
+                u.inventory.append(u.item)
+                u.item = None
+                save_user_state(chat_id, owner_id)
+                await schedule_edit(
+                    cq.message,
+                    text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                    reply_markup=kb_create_menu(owner_id),
+                )
+            finally:
+                u.busy = False
+            return
+
+        if inv_action == "open":
+            page = 0
+            if len(parts) >= 5:
+                try:
+                    page = max(0, int(parts[4]))
+                except Exception:
+                    page = 0
+            await schedule_edit(
+                cq.message,
+                text=inventory_text(u, page),
+                reply_markup=kb_inventory(owner_id, u, page),
+            )
+            await safe_answer(cq, "Инвентарь")
+            return
+
+        if inv_action == "take":
+            if len(parts) < 5:
+                await safe_answer(cq, "Нет индекса", show_alert=True)
+                return
+            try:
+                idx = int(parts[4])
+            except Exception:
+                await safe_answer(cq, "Неверный индекс", show_alert=True)
+                return
+            if idx < 0 or idx >= len(u.inventory):
+                await safe_answer(cq, "Нет такого слота", show_alert=True)
+                return
+            if u.item and u.item.alive and u.item.level < MAX_LEVEL:
+                await safe_answer(cq, "Сначала сохрани или сломай текущий предмет", show_alert=True)
+                return
+
+            u.busy = True
+            try:
+                await safe_answer(cq, "Обрабатываю…")
+                await set_busy_ui(cq.message, owner_id, name, u)
+                taken = u.inventory.pop(idx)
+                u.item = taken
+                save_user_state(chat_id, owner_id)
+                await schedule_edit(
+                    cq.message,
+                    text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                    reply_markup=kb_main(owner_id, u) if u.item else kb_create_menu(owner_id),
+                )
+            finally:
+                u.busy = False
+            return
+
+        if inv_action == "dropask":
+            if len(parts) < 6:
+                await safe_answer(cq, "Нет индекса", show_alert=True)
+                return
+            try:
+                idx = int(parts[4])
+                page = max(0, int(parts[5]))
+            except Exception:
+                await safe_answer(cq, "Неверные параметры", show_alert=True)
+                return
+            if idx < 0 or idx >= len(u.inventory):
+                await safe_answer(cq, "Нет такого слота", show_alert=True)
+                return
+
+            await safe_answer(cq, "Подтвердите удаление…")
+            await schedule_edit(
+                cq.message,
+                text=inventory_text(u, page) + f"\n\nУдалить слот #{idx+1} ({item_label(u.inventory[idx])})?",
+                reply_markup=kb_inventory_confirm_drop(owner_id, idx, page),
+            )
+            return
+
+        if inv_action == "drop":
+            if len(parts) < 5:
+                await safe_answer(cq, "Нет индекса", show_alert=True)
+                return
+            try:
+                idx = int(parts[4])
+                page = max(0, int(parts[5])) if len(parts) >= 6 else 0
+            except Exception:
+                await safe_answer(cq, "Неверные параметры", show_alert=True)
+                return
+            if idx < 0 or idx >= len(u.inventory):
+                await safe_answer(cq, "Нет такого слота", show_alert=True)
+                return
+
+            u.busy = True
+            try:
+                await safe_answer(cq, "Удаляю…")
+                await set_busy_ui(cq.message, owner_id, name, u)
+
+                _ = u.inventory.pop(idx)
+                save_user_state(chat_id, owner_id)
+
+                total_after = len(u.inventory)
+                max_page = max(0, (total_after - 1) // INV_PAGE_SIZE) if total_after else 0
+                page = min(page, max_page)
+
+                await schedule_edit(
+                    cq.message,
+                    text=inventory_text(u, page),
+                    reply_markup=kb_inventory(owner_id, u, page),
+                )
+            finally:
+                u.busy = False
+            return
+
+        if inv_action == "equip":
+            # формат: u:{owner}:inv:equip:{idx}:{page}
+            if len(parts) < 6:
+                await safe_answer(cq, "Неверные параметры", show_alert=True)
+                return
+            try:
+                idx = int(parts[4])
+                page = max(0, int(parts[5]))
+            except Exception:
+                await safe_answer(cq, "Неверные параметры", show_alert=True)
+                return
+
+            u.busy = True
+            try:
+                ok, msg = equip_from_inventory(u, idx)
+                if not ok:
+                    await safe_answer(cq, msg, show_alert=True)
+                else:
+                    save_user_state(chat_id, owner_id)
+                    await safe_answer(cq, msg)
+                total_after = len(u.inventory)
+                max_page = max(0, (total_after - 1) // INV_PAGE_SIZE) if total_after else 0
+                page = min(page, max_page)
+                await schedule_edit(
+                    cq.message,
+                    text=inventory_text(u, page),
+                    reply_markup=kb_inventory(owner_id, u, page),
+                )
+            finally:
+                u.busy = False
+            return
+
+        await safe_answer(cq, "Неизвестное действие инвентаря", show_alert=True)
+        return
+    if action == "chest":
+        sub = mode  # open
+        if sub == "open":
+            have_chest = u.stacks.get(GOLDEN_CHEST, 0)
+            have_key   = u.stacks.get(GOLDEN_KEY, 0)
+            if have_chest <= 0:
+                await safe_answer(cq, "Нет Золотых сундуков", show_alert=True)
+                return
+            if have_key <= 0:
+                await safe_answer(cq, f"Нужен {GOLDEN_KEY}", show_alert=True)
+                return
+
+            u.busy = True
+            try:
+                await safe_answer(cq, "Открываю…")
+                u.stacks[GOLDEN_CHEST] = have_chest - 1
+                u.stacks[GOLDEN_KEY]   = have_key - 1
+
+                tier = _weighted_choice(CHEST_TIER_WEIGHTS)
+                reward_list = CHEST_REWARDS[tier]
+                kind, name_reward, val = random.choice(reward_list)
+
+                reward_text = _give_reward(u, kind, name_reward, val)
+                save_user_state(chat_id, owner_id)
+                log_chest_reward(chat_id=chat_id, user_id=user_id,
+                                 user_name=name, reward_text=reward_text)
+
+                try:
+                    await cq.message.answer(f"🎁 {name} открыл {GOLDEN_CHEST} и получил: {reward_text}")
+                except Exception:
+                    pass
+
+                page = 0
+                await schedule_edit(
+                    cq.message,
+                    text=inventory_text(u, page),
+                    reply_markup=kb_inventory(owner_id, u, page),
+                )
+            finally:
+                u.busy = False
+            return
+
+        await safe_answer(cq, "Неизвестное действие сундука", show_alert=True)
+        return
+
+    if action == "gear":
+        sub = mode  # open | unequip | noop
+        if sub == "open":
+            await schedule_edit(
+                cq.message,
+                text=f"Экипировка:\n{_equipment_summary(u)}",
+                reply_markup=kb_equipment(owner_id, u),
+            )
+            await safe_answer(cq, "Экипировка")
+            return
+        if sub == "unequip":
+            if len(parts) < 5:
+                await safe_answer(cq, "Нет слота", show_alert=True)
+                return
+            slot = parts[4]
+            u.busy = True
+            try:
+                ok, msg = unequip_to_inventory(u, slot)
+                if not ok:
+                    await safe_answer(cq, msg, show_alert=True)
+                else:
+                    save_user_state(chat_id, owner_id)
+                    await safe_answer(cq, msg)
+                await schedule_edit(
+                    cq.message,
+                    text=f"Экипировка:\n{_equipment_summary(u)}",
+                    reply_markup=kb_equipment(owner_id, u),
+                )
+            finally:
+                u.busy = False
+            return
+        if sub == "noop":
+            await safe_answer(cq, "—")
+            return
+
+    if action == "up":
+        if mode not in ("n", "b"):
+            mode = "n"
+
+        lock = get_lock(chat_id, user_id)
+        if lock.locked():
+            await safe_answer(cq, "Подожди, идёт попытка…")
+            return
+
+        async with lock:
+            if u.item is None or not u.item.alive:
+                await safe_answer(cq, "Предмета нет. Выбери предмет.", show_alert=True)
+                return
+            if u.item.level >= MAX_LEVEL:
+                await safe_answer(cq, "Уже максимум +9", show_alert=True)
+                return
+
+            u.busy = True
+            try:
+                await safe_answer(cq, "Обрабатываю…")
+                await set_busy_ui(cq.message, owner_id, name, u)
+
+                cur = u.item.level
+                next_level = cur + 1
+                mode_key = "normal" if mode == "n" else "blessed"
+                mode_name = "обычный" if mode == "n" else "благой"
+                chance = get_success_rate(u.item.name, next_level, mode_key)
+
+                roll = random.randint(1, 100)
+                success = (roll <= chance)
+
+                if success:
+                    if user_id in ADMIN_IDS and next_level >= 4:
+                        await safe_answer(
+                            cq,
+                            f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100",
+                            show_alert=True
+                        )
+                    else:
+                        await safe_answer(cq, "Ап прошёл")
+
+                    u.item.level = next_level
+                    u.stats.success += 1
+                    save_user_state(chat_id, owner_id)
+
+                    # обновим личный рекорд в этом чате (если побили)
+                    _ = maybe_update_best(chat_id, user_id, u.item.name, next_level)
+
+                    # логируем удачу (+ отправка в админ-лог при наличии)
+                    log_upgrade_success(
+                        chat_id=chat_id,
+                        user_id=user_id,
+                        user_name=name,
+                        item_name=u.item.name,
+                        from_lvl=cur,
+                        to_lvl=next_level,
+                        mode=mode_key,
+                        roll=roll,
+                        chance=chance
+                    )
+
+                    msg = f"Усиление предмета +{cur} {u.item.name} до +{next_level} {u.item.name} прошло удачно!"
+                    if next_level in (7, 8, 9):
+                        try:
+                            await cq.message.answer(f"{name} успешно усилил {u.item.name} на +{next_level}")
+                        except Exception:
+                            pass
+
+                    # возможный дроп ключа/сундука
+                    drops = _maybe_stack_drop(u, chat_id, owner_id, name)
+                    if drops:
+                        pretty = ", ".join(
+                            ["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops]
+                        )
+                        msg += f"\n\nТакже выпало: {pretty}"
+
+                    await schedule_edit(
+                        cq.message,
+                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
+                        reply_markup=kb_main(owner_id, u),
+                    )
+
+                else:
+                    if user_id in ADMIN_IDS:
+                        await safe_answer(cq, f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100", show_alert=True)
+                    else:
+                        await safe_answer(cq, "Сломалось")
+
+                    u.stats.broken += 1
+
+                    cur_name = u.item.name
+                    cur_level = u.item.level
+
+                    # только помечаем слом
+                    u.item.alive = False
+                    save_user_state(chat_id, owner_id)
+
+                    if cur_level >= 7:
+                        try:
+                            await cq.message.answer(f"{name} сломал +{cur_level} {cur_name}")
+                        except Exception:
+                            pass
+
+                    msg = f"Неудача при усилении предмета +{cur_level} {cur_name}"
+
+                    drops = _maybe_stack_drop(u, chat_id, owner_id, name)
+                    if drops:
+                        pretty = ", ".join(["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops])
+                        msg += f"\n\nТакже выпало: {pretty}"
+
+                    await schedule_edit(
+                        cq.message,
+                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
+                        reply_markup=kb_broken(owner_id),  # возвращаем меню выбора
+                    )
+
+            finally:
+                u.busy = False
+        return
+
+    await safe_answer(cq, "Ок")
+
+# ---------- запуск ----------
+# --- утилита: полностью снести команды во всех широких скоупах/языках ---
+async def _purge_all_bot_commands(bot: Bot):
+    from aiogram.types import (
+        BotCommandScopeDefault,
+        BotCommandScopeAllPrivateChats,
+        BotCommandScopeAllGroupChats,
+        BotCommandScopeAllChatAdministrators,
+    )
+    scopes = [
+        BotCommandScopeDefault(),
+        BotCommandScopeAllPrivateChats(),
+        BotCommandScopeAllGroupChats(),
+        BotCommandScopeAllChatAdministrators(),
+    ]
+    langs = [None, "ru", "en", "uk"]  # расширяй при необходимости
+
+    for scope in scopes:
+        for lang in langs:
+            try:
+                await bot.delete_my_commands(scope=scope, language_code=lang)
+            except Exception:
+                # игнорируем отсутствие команд/прав
+                pass
+
+async def main():
+    global BOT_SINGLETON
+    init_db()
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    BOT_SINGLETON = bot
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    # Жёсткая очистка команд во всех «широких» скоупах
+    await _purge_all_bot_commands(bot)
+
+    # Ставим общий список команд для всех пользователей
+    common_cmds = [
+        BotCommand(command="forge", description="Открыть панель"),
+        BotCommand(command="create", description="Выбрать и создать предмет"),
+        BotCommand(command="status", description="Показать мой статус"),
+        BotCommand(command="nick", description="Установить ник"),
+        BotCommand(command="help", description="Помощь"),
+    ]
+    # Опционально «обнулить», чтобы пнуть кэш клиентов
+    try:
+        await bot.set_my_commands([], scope=None)
+    except Exception:
+        pass
+    await bot.set_my_commands(common_cmds)
+
+    log.info("Bot started")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main()) 
