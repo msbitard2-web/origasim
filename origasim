@@ -513,13 +513,13 @@ def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
     return table.get(next_level, 0)
 
 def initial_level_for(item_name: str) -> int:
-    # Оружия -> +3, остальная экипировка -> +1
+    # Оружие → +3, всё остальное → +2
     WEAPON_SET = set(CATEGORIES.get("Оружия", [])) | {DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD, ORB_SUMMONER}
     if item_name in WEAPON_SET:
         return 3
     for cat_name, items in CATEGORIES.items():
         if cat_name != "Оружия" and item_name in items:
-            return 1
+            return 2
     return 0
 
 
@@ -888,6 +888,75 @@ def fetch_recent_plus7plus(limit: int = 20) -> List[Tuple]:
     finally:
         con.close()
 
+def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 20, global_scope: bool = False) -> List[Tuple[str, int, int, int, int]]:
+    """
+    Возвращает топ игроков по проценту удачи.
+    База для расчёта — stats.success и stats.broken из таблицы states (по каждому user_id, chat_id).
+    Порог min_attempts — минимальное число апов (success+broken), чтобы попасть в топ.
+
+    Результат: список кортежей (name, user_id, pct, success, broken, total)
+    Отсортировано по pct ↓, затем по total ↓.
+    """
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        if global_scope:
+            cur.execute("SELECT user_id, data FROM states")
+        else:
+            cur.execute("SELECT user_id, data FROM states WHERE chat_id=?", (chat_id,))
+        rows = cur.fetchall()
+
+        acc: Dict[int, Tuple[int, int]] = {}
+        for uid, data in rows:
+            try:
+                d = json.loads(data)
+                stats = d.get("stats", {})
+                success = int(stats.get("success", 0))
+                broken = int(stats.get("broken", 0))
+                total = success + broken
+                if total <= 0:
+                    continue
+                if uid not in acc:
+                    acc[uid] = (0, 0)
+                s0, b0 = acc[uid]
+                acc[uid] = (s0 + success, b0 + broken)
+            except Exception:
+                continue
+
+        candidates: List[Tuple[int, int, int, int]] = []
+        for uid, (success, broken) in acc.items():
+            total = success + broken
+            if total < max(1, int(min_attempts)):
+                continue
+            pct = int(round((success * 100) / total))
+            candidates.append((uid, pct, success, broken))
+
+        if not candidates:
+            return []
+
+        ids = [uid for uid, _, _, _ in candidates]
+        names: Dict[int, str] = {}
+        q_marks = ",".join("?" for _ in ids)
+        try:
+            if ids:
+                cur.execute(f"SELECT user_id, nickname FROM players_global WHERE user_id IN ({q_marks})", ids)
+                for uid, nick in cur.fetchall():
+                    names[uid] = nick
+        except Exception:
+            pass
+
+        out: List[Tuple[str, int, int, int, int, int]] = []
+        for uid, pct, success, broken in candidates:
+            total = success + broken
+            name = names.get(uid, f"user{uid}")
+            out.append((name, uid, pct, success, broken, total))
+
+        out.sort(key=lambda x: (x[2], x[5]), reverse=True)
+        return out[:max(1, int(limit))]
+    finally:
+        con.close()
+
+
 def fetch_top_plus9(limit: int = 10) -> List[Tuple]:
     con = sqlite3.connect(DB_PATH)
     try:
@@ -1245,9 +1314,10 @@ def fmt_state(u: UserState) -> str:
     return f"{u.item.name} +{u.item.level}"
 
 def fmt_stats(u: UserState) -> str:
-    s = u.stats
+    total_upgrades = u.stats.success + u.stats.broken
+    luck_pct = int(round((u.stats.success * 100) / total_upgrades)) if total_upgrades > 0 else 0
     inv = f"Инвентарь: {len(u.inventory)}/{u.inv_capacity}"
-    return f"Попыток {s.attempts} • Успехов {s.success} • Поломок {s.broken} • {inv}"
+    return f"Процент удачи: {luck_pct}% • {inv}"
 
 def item_label(it: ItemState) -> str:
     return f"{it.name} +{it.level}" + ("" if it.alive else " (слом.)")
@@ -1610,6 +1680,67 @@ async def cmd_status(m: Message):
 def _fmt_ts(ts: int) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
+@router.message(Command("lucktop"))
+async def cmd_lucktop(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+
+    parts = (m.text or "").split()
+    min_attempts = 20
+    limit = 20
+    if len(parts) >= 2:
+        try:
+            min_attempts = max(1, int(parts[1]))
+        except Exception:
+            pass
+    if len(parts) >= 3:
+        try:
+            limit = max(1, min(50, int(parts[2])))
+        except Exception:
+            pass
+
+    rows = fetch_lucktop(m.chat.id, min_attempts=min_attempts, limit=limit, global_scope=False)
+    if not rows:
+        await m.reply("Нет данных для топа (возможно, у игроков слишком мало апов).")
+        return
+
+    lines = [f"🍀 Топ удачи по чату (порог ≥{min_attempts} апов):"]
+    for i, (name, uid, pct, succ, brok, total) in enumerate(rows, start=1):
+        lines.append(f"{i}. {name} — {pct}% (успехов {succ}/{total}, поломок {brok})")
+    await m.reply("\n".join(lines))
+
+@router.message(Command("lucktop_all"))
+async def cmd_lucktop_all(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+
+    parts = (m.text or "").split()
+    min_attempts = 50
+    limit = 20
+    if len(parts) >= 2:
+        try:
+            min_attempts = max(1, int(parts[1]))
+        except Exception:
+            pass
+    if len(parts) >= 3:
+        try:
+            limit = max(1, min(50, int(parts[2])))
+        except Exception:
+            pass
+
+    rows = fetch_lucktop(None, min_attempts=min_attempts, limit=limit, global_scope=True)
+    if not rows:
+        await m.reply("Нет данных для глобального топа (мало апов).")
+        return
+
+    lines = [f"🌐🍀 Глобальный топ удачи (порог ≥{min_attempts} апов):"]
+    for i, (name, uid, pct, succ, brok, total) in enumerate(rows, start=1):
+        lines.append(f"{i}. {name} — {pct}% (успехов {succ}/{total}, поломок {brok})")
+    await m.reply("\n".join(lines))
+
+
 @router.message(Command("admin"))
 async def cmd_admin(m: Message):
     ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
@@ -1640,6 +1771,8 @@ async def cmd_admin(m: Message):
             BotCommand(command="players_all", description="Игроки глобально"),
             BotCommand(command="grant", description="Выдать предмет/стаки"),
             BotCommand(command="ulog", description="Логи игрока"),
+            BotCommand(command="lucktop", description="Топ удачи (по чату)"),
+            BotCommand(command="lucktop_all", description="Топ удачи (глобально)"),
         ]
         full_for_admin = [
             BotCommand(command="forge", description="Открыть панель"),
