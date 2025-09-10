@@ -1687,6 +1687,16 @@ def _equipment_summary(u: UserState) -> str:
             lines.append(f"{names[slot]}: —")
     return "\n".join(lines)
 
+def remember_last_template(u: "UserState", name: str | None = None) -> None:
+    if name:
+        u.last_item_template = name
+    elif getattr(u, "item", None):
+        try:
+            u.last_item_template = u.item.name
+        except Exception:
+            pass
+
+
 def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None) -> str:
     core = f"Игрок: {user_name}\n{fmt_state(u)}\n{fmt_stats(u)}"
     eq = _equipment_summary(u)
@@ -2267,6 +2277,12 @@ async def callbacks(cq: CallbackQuery):
 
     u = load_user_state(chat_id, owner_id)
 
+    data = cq.data or ""
+    parts = data.split(":", 1)
+    action = parts[0]
+    item_name = parts[1] if len(parts) > 1 else None
+
+
     if user_id != owner_id:
         await safe_answer(cq, "Это не твоя панель", show_alert=True)
         return
@@ -2441,7 +2457,14 @@ async def callbacks(cq: CallbackQuery):
     try:
         await safe_answer(cq, "Обрабатываю…")
         await set_busy_ui(cq.message, owner_id, name, u)
-        u.last_item_template = item_name  # чтобы работала «✨ Получить такой же»
+            if item_name:
+        u.last_item_template = item_name
+    elif u.item:
+        try:
+            u.last_item_template = u.item.name
+        except Exception:
+            pass
+
         u.item = ItemState(name=item_name, level=initial_level_for(item_name), alive=True)
         u.stats.attempts += 1
         save_user_state(chat_id, owner_id)
