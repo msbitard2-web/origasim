@@ -15,8 +15,6 @@ import json
 from pathlib import Path
 from datetime import datetime
 import json as _json
-import hashlib
-
 
 # --- .env загрузка ---
 def _load_env():
@@ -60,29 +58,53 @@ def init_db():
     try:
         cur = con.cursor()
 
-        # --- базовые состояния (по чатам) ---
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS states (
-            user_id   INTEGER NOT NULL,
-            chat_id   INTEGER NOT NULL,
-            data      TEXT    NOT NULL,
-            PRIMARY KEY (user_id, chat_id)
-        )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_user ON states(user_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_chat ON states(chat_id)")
+        # --- states: миграция к составному PK (user_id, chat_id) ---
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='states'")
+        has_states = cur.fetchone() is not None
+        if has_states:
+            cur.execute("PRAGMA table_info(states)")
+            cols = cur.fetchall()  # [(cid,name,type,notnull,dflt,pk), ...]
+            pk_cols = [c[1] for c in cols if int(c[5] or 0) > 0]
+            # правильный вариант — два PK-столбца в порядке: user_id, chat_id
+            if pk_cols != ["user_id", "chat_id"]:
+                # пересоздаём корректно
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS states_new (
+                        user_id   INTEGER NOT NULL,
+                        chat_id   INTEGER NOT NULL,
+                        data      TEXT    NOT NULL,
+                        PRIMARY KEY (user_id, chat_id)
+                    )
+                """)
+                # переносим данные (что есть)
+                try:
+                    cur.execute("""
+                        INSERT OR REPLACE INTO states_new (user_id, chat_id, data)
+                        SELECT user_id, chat_id, data FROM states
+                    """)
+                except Exception:
+                    # если старой колонке chat_id вдруг нет — создаём одну запись на чат=0
+                    cur.execute("""
+                        INSERT OR REPLACE INTO states_new (user_id, chat_id, data)
+                        SELECT user_id, 0 AS chat_id, data FROM states
+                    """)
+                cur.execute("DROP TABLE states")
+                cur.execute("ALTER TABLE states_new RENAME TO states")
+        else:
+            # первая инициализация
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS states (
+                    user_id   INTEGER NOT NULL,
+                    chat_id   INTEGER NOT NULL,
+                    data      TEXT    NOT NULL,
+                    PRIMARY KEY (user_id, chat_id)
+                )
+            """)
 
-        # --- глобальные состояния (один на user_id) ---
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS states_global (
-            user_id     INTEGER PRIMARY KEY,
-            data        TEXT    NOT NULL,
-            updated_ts  INTEGER NOT NULL
-        )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_global_ts ON states_global(updated_ts)")
+        # индексы для states (на случай больших таблиц)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_user_chat ON states(user_id, chat_id)")
 
-        # --- логи апгрейдов ---
+        # --- остальные таблицы как были ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS upgrades (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,7 +123,7 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_to9 ON upgrades(item_name, to_lvl)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_user ON upgrades(user_id)")
 
-        # --- сундуки ---
+        # сундуки
         cur.execute("""
         CREATE TABLE IF NOT EXISTS chest_rewards (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,7 +137,7 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_ts ON chest_rewards(ts)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_user ON chest_rewards(user_id)")
 
-        # --- устаревшая локальная таблица игроков (для миграции) ---
+        # никнеймы (legacy) + глобальные игроки/членство
         cur.execute("""
         CREATE TABLE IF NOT EXISTS players (
             chat_id       INTEGER NOT NULL,
@@ -129,7 +151,6 @@ def init_db():
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_chat_nick ON players(chat_id, nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_seen ON players(chat_id, last_seen_ts DESC)")
 
-        # --- глобальные игроки и присутствие по чатам ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS players_global (
             user_id      INTEGER PRIMARY KEY,
@@ -152,7 +173,7 @@ def init_db():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_chat_seen ON memberships(chat_id, last_seen_ts DESC)")
 
-        # --- лучшие достижения ---
+        # лучший ап по чату
         cur.execute("""
         CREATE TABLE IF NOT EXISTS best_achievements (
             user_id   INTEGER NOT NULL,
@@ -165,7 +186,7 @@ def init_db():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_best_level ON best_achievements(chat_id, level DESC)")
 
-        # --- аудит событий ---
+        # аудит
         cur.execute("""
         CREATE TABLE IF NOT EXISTS audit_events (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,15 +194,15 @@ def init_db():
             chat_id    INTEGER NOT NULL,
             user_id    INTEGER NOT NULL,
             user_name  TEXT    NOT NULL,
-            kind       TEXT    NOT NULL, -- 'command' | 'callback'
-            action     TEXT    NOT NULL, -- название команды или Action из callback
-            payload    TEXT    NOT NULL  -- полный текст сообщения/данные callback
+            kind       TEXT    NOT NULL,
+            action     TEXT    NOT NULL,
+            payload    TEXT    NOT NULL
         )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_user_ts ON audit_events(user_id, ts DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_chat_ts ON audit_events(chat_id, ts DESC)")
 
-        # --- миграция со старой players -> players_global/memberships (если нужно) ---
+        # миграция с legacy players -> global/memberships (однократно)
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='players'")
         has_legacy = cur.fetchone() is not None
         if has_legacy:
@@ -190,10 +211,7 @@ def init_db():
             if empty:
                 cur.execute("""
                     INSERT OR IGNORE INTO players_global(user_id, nickname, created_ts, last_seen_ts)
-                    SELECT user_id,
-                           MIN(nickname),
-                           MIN(created_ts),
-                           MAX(last_seen_ts)
+                    SELECT user_id, MIN(nickname), MIN(created_ts), MAX(last_seen_ts)
                     FROM players
                     GROUP BY user_id
                 """)
@@ -698,83 +716,55 @@ def _user_from_dict(d: dict) -> UserState:
 STATES: Dict[Tuple[int, int], UserState] = {}
 
 def load_user_state(chat_id: int, user_id: int) -> UserState:
-    key = (chat_id, user_id)
+    key = (user_id)
     u = STATES.get(key)
     if u is not None:
         return u
 
-    # читаем обе таблицы
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
+        # 1) Пытаемся найти состояние ровно для этого (chat_id, user_id)
         cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
-        row_chat = cur.fetchone()
-        cur.execute("SELECT data FROM states_global WHERE user_id=?", (user_id,))
-        row_glob = cur.fetchone()
+        row = cur.fetchone()
+
+        # 2) Если не нашли — ищем ЛЮБОЕ последнее состояние пользователя
+        if not row:
+            cur.execute("""
+                SELECT data FROM states
+                WHERE user_id=?
+                ORDER BY rowid DESC
+                LIMIT 1
+            """, (user_id,))
+            row_any = cur.fetchone()
+            if row_any:
+                # Скопируем найденное состояние в текущий чат (для будущих обращений)
+                try:
+                    data = row_any[0]
+                    cur.execute("REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
+                                (user_id, chat_id, data))
+                    con.commit()
+                    row = (data,)
+                except Exception:
+                    # даже если копирование не удалось — просто используем найденное в оперативке
+                    row = row_any
+
     finally:
         con.close()
 
-    # приоритет: сначала global, потом chat
-    if row_glob and row_glob[0]:
-        chosen_json = row_glob[0]
-
-        # зеркалим в chat, если там пусто/другое
-        con = sqlite3.connect(DB_PATH)
+    if row:
         try:
-            cur = con.cursor()
-            cur.execute(
-                "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
-                (user_id, chat_id, chosen_json)
-            )
-            con.commit()
-        finally:
-            con.close()
-
-    elif row_chat and row_chat[0]:
-        chosen_json = row_chat[0]
-
-        # при необходимости заливаем/обновляем global
-        con = sqlite3.connect(DB_PATH)
-        try:
-            cur = con.cursor()
-            cur.execute("""
-                INSERT INTO states_global(user_id, data, updated_ts)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    data=excluded.data,
-                    updated_ts=excluded.updated_ts
-            """, (user_id, row_chat[0], int(time.time())))
-            con.commit()
-        finally:
-            con.close()
-
-    else:
-        chosen_json = None
-
-    # разбор/инициализация
-    if chosen_json:
-        try:
-            u = _user_from_dict(json.loads(chosen_json))
+            data = json.loads(row[0])
+            u = _user_from_dict(data)
         except Exception:
+            # Не парсится — НЕ создаём пустое состояние, а делаем «мягкий» дефолт и НЕ сохраняем обратно
+            log.exception("Corrupted state for user_id=%s chat_id=%s; serving default in-memory only", user_id, chat_id)
             u = UserState()
     else:
         u = UserState()
 
     STATES[key] = u
     return u
-
-
-    # автосинх сразу после загрузки (RAM -> обе таблицы)
-    try:
-        save_user_state(chat_id, user_id)
-        log.info("State autosync: user_id=%s chat_id=%s chosen=%s len=%s",
-                 user_id, chat_id, chosen_src, len(chosen_json) if chosen_json else 0)
-    except Exception as e:
-        log.warning("State autosync failed: user_id=%s chat_id=%s err=%s", user_id, chat_id, e)
-
-    return u
-
-
 
 def _maybe_stack_drop(u: UserState, chat_id: int, user_id: int, user_name: str) -> List[str]:
     got = []
@@ -788,63 +778,13 @@ def _maybe_stack_drop(u: UserState, chat_id: int, user_id: int, user_name: str) 
         save_user_state(chat_id, user_id)
     return got
 
-def resync_user_state(chat_id: int, user_id: int, prefer: str = "longer") -> str:
-    """
-    prefer: 'longer' | 'global' | 'chat'
-    Берём JSON по правилу prefer и пишем в обе таблицы + RAM.
-    """
-    con = sqlite3.connect(DB_PATH)
-    try:
-        cur = con.cursor()
-        cur.execute("SELECT data FROM states_global WHERE user_id=?", (user_id,))
-        row = cur.fetchone()
-        data_g = row[0] if row else None
-
-        cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
-        row = cur.fetchone()
-        data_c = row[0] if row else None
-    finally:
-        con.close()
-
-    if not data_g and not data_c:
-        STATES[(chat_id, user_id)] = UserState()
-        save_user_state(chat_id, user_id)
-        return "Нет данных в обеих таблицах. Создано пустое состояние и записано глобально/помчатово."
-
-    if prefer == "global" and data_g:
-        chosen = data_g
-        src = "global"
-    elif prefer == "chat" and data_c:
-        chosen = data_c
-        src = "chat"
-    else:
-        # longer
-        if (data_g or "") >= (data_c or ""):
-            chosen = data_g or data_c
-            src = "global" if data_g else "chat"
-        else:
-            chosen = data_c or data_g
-            src = "chat" if data_c else "global"
-
-    try:
-        u = _user_from_dict(json.loads(chosen))
-    except Exception:
-        u = UserState()
-
-    STATES[(chat_id, user_id)] = u
-    save_user_state(chat_id, user_id)
-    return f"Синхронизировано из {src}: len={len(chosen)}."
-
-
 
 def save_user_state(chat_id: int, user_id: int):
-    key = (chat_id, user_id)
+    key = (user_id)
     u = STATES.get(key)
     if u is None:
         return
     data = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":"))
-
-    # в states (по чату)
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
@@ -852,59 +792,6 @@ def save_user_state(chat_id: int, user_id: int):
         con.commit()
     finally:
         con.close()
-
-    # в states_global (глобально)
-    con = sqlite3.connect(DB_PATH)
-    try:
-        cur = con.cursor()
-        cur.execute("""
-            INSERT INTO states_global(user_id, data, updated_ts)
-            VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                data=excluded.data,
-                updated_ts=excluded.updated_ts
-        """, (user_id, data, int(time.time())))
-        con.commit()
-    finally:
-        con.close()
-
-
-def _load_state_global(user_id: int) -> Optional[dict]:
-    con = sqlite3.connect(DB_PATH)
-    try:
-        cur = con.cursor()
-        cur.execute("SELECT data FROM states_global WHERE user_id=?", (user_id,))
-        row = cur.fetchone()
-        if not row:
-            return None
-        try:
-            return json.loads(row[0])
-        except Exception:
-            return None
-    finally:
-        con.close()
-
-def _save_state_global(user_id: int, data: dict) -> None:
-    ts = int(time.time())
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    con = sqlite3.connect(DB_PATH)
-    try:
-        cur = con.cursor()
-        cur.execute(
-            """
-            INSERT INTO states_global(user_id, data, updated_ts)
-            VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                data=excluded.data,
-                updated_ts=excluded.updated_ts
-            """,
-            (user_id, payload, ts),
-        )
-        con.commit()
-    finally:
-        con.close()
-
-
 
 # ---------- лог апгрейдов (один раз) ----------
 def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
@@ -1435,10 +1322,6 @@ def fmt_stats(u: UserState) -> str:
 def item_label(it: ItemState) -> str:
     return f"{it.name} +{it.level}" + ("" if it.alive else " (слом.)")
 
-def _sha1(s: str) -> str:
-    return hashlib.sha1(s.encode("utf-8")).hexdigest()
-
-
 def kb_create_menu(owner_id: int) -> InlineKeyboardMarkup:
     rows = []
     cats = list(CATEGORIES.keys())
@@ -1689,84 +1572,16 @@ async def start(m: Message):
         return
     await cmd_forge(m)
 
-@router.message(Command("statesync"))
-async def cmd_statesync(m: Message):
-    parts = (m.text or "").split()
-    mode = parts[1].lower() if len(parts) >= 2 else "help"
-    uid = m.from_user.id
-    cid = m.chat.id
-
-    con = sqlite3.connect(DB_PATH)
-    try:
-        cur = con.cursor()
-        cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (uid, cid))
-        row_chat = cur.fetchone()
-        cur.execute("SELECT data FROM states_global WHERE user_id=?", (uid,))
-        row_glob = cur.fetchone()
-    finally:
-        con.close()
-
-    chat_json = row_chat[0] if row_chat else None
-    glob_json = row_glob[0] if row_glob else None
-
-    if mode == "pull":
-        if not glob_json:
-            await m.reply("В global нет состояния — тянуть нечего.")
-            return
-        con = sqlite3.connect(DB_PATH)
-        try:
-            cur = con.cursor()
-            cur.execute(
-                "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
-                (uid, cid, glob_json)
-            )
-            con.commit()
-        finally:
-            con.close()
-        STATES[(cid, uid)] = _user_from_dict(json.loads(glob_json))
-        await m.reply("Синхронизировано: global → chat (и RAM).")
-        return
-
-    if mode == "push":
-        src = chat_json
-        if not src:
-            u_ram = STATES.get((cid, uid))
-            if u_ram:
-                src = json.dumps(_user_to_dict(u_ram), ensure_ascii=False, separators=(",", ":"))
-        if not src:
-            await m.reply("В чате и RAM пусто — нечего пушить.")
-            return
-        con = sqlite3.connect(DB_PATH)
-        try:
-            cur = con.cursor()
-            cur.execute("""
-                INSERT INTO states_global(user_id, data, updated_ts)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    data=excluded.data,
-                    updated_ts=excluded.updated_ts
-            """, (uid, src, int(time.time())))
-            con.commit()
-        finally:
-            con.close()
-        await m.reply("Синхронизировано: chat/RAM → global.")
-        return
-
-    await m.reply("Использование: /statesync pull | /statesync push")
-
-
-
 @router.message(Command("help"))
 async def cmd_help(m: Message):
-    # ... ваш существующий текст ...
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/help", m.text or "")
     await m.reply(
         "Команды:\n"
         "/forge — открыть твою панель с кнопками\n"
         "/create — выбрать предмет и создать\n"
         "/status — показать твой статус\n"
         "/nick НИК — установить или сменить ник\n"
-        "/state_save — сохранить прогресс в облако\n"
-        "/state_apply — применить мой облачный прогресс в этом чате\n"
         "/help — эта подсказка\n\n"
         "Ачивки: отдельное сообщение при +7, +8, +9.\n"
         "Инвентарь: 25 слотов, можно сохранить предмет и вернуться позже.\n"
@@ -1774,7 +1589,6 @@ async def cmd_help(m: Message):
         "Сундуки и ключи: 🔑 Золотой ключ и 🎁 Золотой сундук могут выпадать после точки или слома. "
         "Сундук открывается при наличии ключа.\n"
     )
-
 
 # Глобальный лог ошибок, чтобы видеть падения хэндлеров
 @router.errors()
@@ -1866,58 +1680,6 @@ async def cmd_status(m: Message):
 def _fmt_ts(ts: int) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
-@router.message(Command("statecheck"))
-async def cmd_statecheck(m: Message):
-    uid = m.from_user.id
-    cid = m.chat.id
-
-    ensure_player(cid, uid, m.from_user.full_name)
-    u = load_user_state(cid, uid)  # форс подтягивание из глобала
-
-    live_json = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":")) if u else ""
-
-    con = sqlite3.connect(DB_PATH)
-    try:
-        cur = con.cursor()
-        cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (uid, cid))
-        row_chat = cur.fetchone()
-        cur.execute("SELECT data FROM states_global WHERE user_id=?", (uid,))
-        row_glob = cur.fetchone()
-    finally:
-        con.close()
-
-    chat_json = row_chat[0] if row_chat else ""
-    glob_json = row_glob[0] if row_glob else ""
-
-    def sig(s: str) -> str:
-        return f"len={len(s)} sha1={_sha1(s)[:10]}" if s else "EMPTY"
-
-    lines = [
-        "🔎 StateCheck",
-        f"user_id={uid} chat_id={cid}",
-        f"live (RAM): {sig(live_json)}",
-        f"states_global: {sig(glob_json)}",
-        f"states(chat): {sig(chat_json)}",
-        "Согласованность:",
-        f"RAM vs global: {'OK' if live_json and live_json == glob_json else 'DIFF/EMPTY'}",
-        f"global vs chat: {'OK' if glob_json and glob_json == chat_json else 'DIFF/EMPTY'}",
-    ]
-    await m.reply("\n".join(lines))
-
-
-
-@router.message(Command("statesave"))
-async def cmd_statesave(m: Message):
-    if not is_admin(m.from_user.id):
-        await m.reply("Команда недоступна.")
-        return
-
-    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
-    _ = load_user_state(m.chat.id, m.from_user.id)
-    save_user_state(m.chat.id, m.from_user.id)
-    await m.reply("✅ Слепок сохранён в states_global (и продублирован в states).")
-
-
 @router.message(Command("lucktop"))
 async def cmd_lucktop(m: Message):
     if not is_admin(m.from_user.id):
@@ -1977,72 +1739,6 @@ async def cmd_lucktop_all(m: Message):
     for i, (name, uid, pct, succ, brok, total) in enumerate(rows, start=1):
         lines.append(f"{i}. {name} — {pct}% (успехов {succ}/{total}, поломок {brok})")
     await m.reply("\n".join(lines))
-
-@router.message(Command("state_save"))
-async def cmd_state_save(m: Message):
-    """
-    Сохранить мой текущий прогресс (из этого чата) в глобальное хранилище states_global.
-    """
-    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
-    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/state_save", m.text or "")
-
-    # Берём live-состояние пользователя (RAM/DB) именно для текущего (chat_id, user_id)
-    u = load_user_state(m.chat.id, m.from_user.id)
-    if not u or (u.item is None and not u.inventory and not u.equipment and not u.stacks):
-        await m.reply("Нечего сохранять: состояние пустое.")
-        return
-
-    data = _user_to_dict(u)
-    try:
-        _save_state_global(m.from_user.id, data)
-    except Exception as e:
-        await m.reply(f"Ошибка при сохранении в облако: {e}")
-        return
-
-    # Небольшой хэш для контроля
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="ignore")
-    import hashlib
-    sha1 = hashlib.sha1(payload).hexdigest()[:10]
-    await m.reply(f"✅ Прогресс сохранён в облако. Хэш: {sha1}")
-
-
-@router.message(Command("state_apply"))
-async def cmd_state_apply(m: Message):
-    """
-    Применить мой глобальный прогресс (states_global) к текущему чату.
-    Перезаписывает states(chat) и RAM для (chat_id, user_id).
-    """
-    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
-    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/state_apply", m.text or "")
-
-    data = _load_state_global(m.from_user.id)
-    if not data:
-        await m.reply("В облаке ничего не найдено. Сначала выполните /state_save в чате, где у вас есть прогресс.")
-        return
-
-    # Преобразуем глобальные данные в локальное состояние и запишем в RAM и таблицу states
-    try:
-        u = _user_from_dict(data)
-    except Exception as e:
-        await m.reply(f"Ошибка разбора облачного состояния: {e}")
-        return
-
-    # Положим в RAM
-    STATES[(m.chat.id, m.from_user.id)] = u
-
-    # Сохраним в таблицу states (персонально для этого чата)
-    try:
-        save_user_state(m.chat.id, m.from_user.id)
-    except Exception as e:
-        await m.reply(f"Ошибка записи в чат-состояние: {e}")
-        return
-
-    # Контрольный хэш
-    payload = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="ignore")
-    import hashlib
-    sha1 = hashlib.sha1(payload).hexdigest()[:10]
-    await m.reply(f"✅ Облачный прогресс применён к этому чату. Хэш: {sha1}")
-
 
 
 @router.message(Command("admin"))
@@ -2944,10 +2640,10 @@ async def callbacks(cq: CallbackQuery):
                     u.stats.success += 1
                     save_user_state(chat_id, owner_id)
 
-                    # обновим личный рекорд
+                    # обновим личный рекорд в этом чате (если побили)
                     _ = maybe_update_best(chat_id, user_id, u.item.name, next_level)
 
-                    # лог удачного апа
+                    # логируем удачу (+ отправка в админ-лог при наличии)
                     log_upgrade_success(
                         chat_id=chat_id,
                         user_id=user_id,
@@ -2960,10 +2656,7 @@ async def callbacks(cq: CallbackQuery):
                         chance=chance
                     )
 
-                    # сообщение для панели
                     msg = f"Усиление предмета +{cur} {u.item.name} до +{next_level} {u.item.name} прошло удачно!"
-
-                    # анонс при +7/8/9
                     if next_level in (7, 8, 9):
                         try:
                             await cq.message.answer(f"{name} успешно усилил {u.item.name} на +{next_level}")
@@ -2978,34 +2671,27 @@ async def callbacks(cq: CallbackQuery):
                         )
                         msg += f"\n\nТакже выпало: {pretty}"
 
-                    # обновляем панель ОДИН РАЗ и выходим
-                    panel_body = f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}"
                     await schedule_edit(
                         cq.message,
-                        text=panel_body,
+                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
                         reply_markup=kb_main(owner_id, u),
                     )
-                    return
 
                 else:
                     if user_id in ADMIN_IDS:
-                        await safe_answer(
-                            cq,
-                            f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100",
-                            show_alert=True
-                        )
+                        await safe_answer(cq, f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100", show_alert=True)
                     else:
                         await safe_answer(cq, "Сломалось")
 
                     u.stats.broken += 1
+
                     cur_name = u.item.name
                     cur_level = u.item.level
 
-                    # помечаем слом
+                    # только помечаем слом
                     u.item.alive = False
                     save_user_state(chat_id, owner_id)
 
-                    # анонс при сломе +7+
                     if cur_level >= 7:
                         try:
                             await cq.message.answer(f"{name} сломал +{cur_level} {cur_name}")
@@ -3016,25 +2702,18 @@ async def callbacks(cq: CallbackQuery):
 
                     drops = _maybe_stack_drop(u, chat_id, owner_id, name)
                     if drops:
-                        pretty = ", ".join(
-                            ["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops]
-                        )
+                        pretty = ", ".join(["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops])
                         msg += f"\n\nТакже выпало: {pretty}"
 
-                    # обновляем панель ОДИН РАЗ и выходим
-                    panel_body = f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}"
                     await schedule_edit(
                         cq.message,
-                        text=panel_body,
-                        reply_markup=kb_broken(owner_id),
+                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
+                        reply_markup=kb_broken(owner_id),  # возвращаем меню выбора
                     )
-                    return
 
             finally:
                 u.busy = False
         return
-
-
 
     await safe_answer(cq, "Ок")
 
