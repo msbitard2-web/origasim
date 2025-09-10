@@ -103,6 +103,17 @@ def init_db():
                 )
             """)
 
+        # --- глобальное состояние пользователя (для переноса между чатами) ---
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS states_global (
+            user_id     INTEGER PRIMARY KEY,
+            data        TEXT    NOT NULL,
+            updated_ts  INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_global_ts ON states_global(updated_ts)")
+
+
         # глобальное состояние пользователя (единое для всех чатов)
         cur.execute("""
         CREATE TABLE IF NOT EXISTS states_global (
@@ -763,56 +774,72 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
     if u is not None:
         return u
 
-    data_g: Optional[str] = None
-    data_c: Optional[str] = None
-
+    # читаем обе копии
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-
-        # 1) читаем глобальную
-        try:
-            cur.execute("SELECT data FROM states_global WHERE user_id=?", (user_id,))
-            row = cur.fetchone()
-            data_g = row[0] if row else None
-        except sqlite3.OperationalError:
-            data_g = None
-
-        # 2) читаем помчатовую (для бэкапа/миграции)
-        try:
-            cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
-            row = cur.fetchone()
-            data_c = row[0] if row else None
-        except sqlite3.OperationalError:
-            data_c = None
+        cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
+        row_chat = cur.fetchone()
+        cur.execute("SELECT data, updated_ts FROM states_global WHERE user_id=?", (user_id,))
+        row_glob = cur.fetchone()
     finally:
         con.close()
 
-    # выбор источника
-    chosen_src = "none"
-    chosen_json: Optional[str] = None
-    if data_g and data_c:
-        if data_g == data_c:
-            chosen_src = "equal"
-            chosen_json = data_g
-        else:
-            # берём более длинную версию как более полную
-            if len(data_g) >= len(data_c):
-                chosen_src = "global"
-                chosen_json = data_g
-            else:
-                chosen_src = "chat"
-                chosen_json = data_c
-    elif data_g:
-        chosen_src = "global_only"
-        chosen_json = data_g
-    elif data_c:
-        chosen_src = "chat_only"
-        chosen_json = data_c
+    chosen_json = None
+
+    if row_chat and row_chat[0]:
+        # есть копия в чате – используем её и при надобности зеркалим в глобальную
+        chosen_json = row_chat[0]
+        if (not row_glob) or (row_glob and row_glob[0] != row_chat[0]):
+            con = sqlite3.connect(DB_PATH)
+            try:
+                cur = con.cursor()
+cur.execute("""
+    INSERT INTO states_global(user_id, data, updated_ts)
+    VALUES (?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+        data=excluded.data,
+        updated_ts=excluded.updated_ts
+""", (user_id, data, ts))
+                con.commit()
+            finally:
+                con.close()
+
+        # приоритет: сначала global, потом chat
+    if row_glob and row_glob[0]:
+        chosen_json = row_glob[0]
+        # зеркалим в chat
+        con = sqlite3.connect(DB_PATH)
+        try:
+            cur = con.cursor()
+            cur.execute(
+                "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
+                (user_id, chat_id, chosen_json)
+            )
+            con.commit()
+        finally:
+            con.close()
+    elif row_chat and row_chat[0]:
+        chosen_json = row_chat[0]
+        # при необходимости заливаем в global
+        con = sqlite3.connect(DB_PATH)
+        try:
+            cur = con.cursor()
+            cur.execute("""
+                INSERT INTO states_global(user_id, data, updated_ts)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    data=excluded.data,
+                    updated_ts=excluded.updated_ts
+            """, (user_id, row_chat[0], int(time.time())))
+            con.commit()
+        finally:
+            con.close()
     else:
-        chosen_src = "empty"
         chosen_json = None
 
+
+    # разбор/инициализация
     if chosen_json:
         try:
             u = _user_from_dict(json.loads(chosen_json))
@@ -822,6 +849,8 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
         u = UserState()
 
     STATES[key] = u
+    return u
+
 
     # автосинх сразу после загрузки (RAM -> обе таблицы)
     try:
@@ -901,20 +930,62 @@ def save_user_state(chat_id: int, user_id: int):
     u = STATES.get(key)
     if u is None:
         return
+
     data = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":"))
+    ts = int(time.time())
 
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        cur.execute("BEGIN")
-        # глобальная запись (единая на пользователя)
-        cur.execute("REPLACE INTO states_global (user_id, data) VALUES (?, ?)", (user_id, data))
-        # дубликат в помчатовую (для совместимости и /statecheck)
-        cur.execute("REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)", (user_id, chat_id, data))
+        # локальная (на чат)
+        cur.execute(
+            "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
+            (user_id, chat_id, data)
+        )
+        # глобальная (на пользователя)
+        cur.execute("""
+            INSERT INTO states_global(user_id, data, updated_ts)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                data=excluded.data,
+                updated_ts=excluded.updated_ts
+        """, (user_id, data, ts))
         con.commit()
-    except Exception:
-        con.rollback()
-        raise
+    finally:
+        con.close()
+
+def _load_state_global(user_id: int) -> Optional[dict]:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT data FROM states_global WHERE user_id=?", (user_id,))
+        row = cur.fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row[0])
+        except Exception:
+            return None
+    finally:
+        con.close()
+
+def _save_state_global(user_id: int, data: dict) -> None:
+    ts = int(time.time())
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute(
+            """
+            INSERT INTO states_global(user_id, data, updated_ts)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                data=excluded.data,
+                updated_ts=excluded.updated_ts
+            """,
+            (user_id, payload, ts),
+        )
+        con.commit()
     finally:
         con.close()
 
@@ -925,6 +996,7 @@ def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
                         item_name: str, from_lvl: int, to_lvl: int,
                         mode: str, roll: int, chance: int) -> None:
     # 1) Запись в БД
+    log.info("SAVE STATE user_id=%s chat_id=%s len=%s", user_id, chat_id, len(data))
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
@@ -1450,7 +1522,7 @@ def item_label(it: ItemState) -> str:
     return f"{it.name} +{it.level}" + ("" if it.alive else " (слом.)")
 
 def _sha1(s: str) -> str:
-    return hashlib.sha1(s.encode("utf-8")).hexdigest()[:10]
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
 
 
 def kb_create_menu(owner_id: int) -> InlineKeyboardMarkup:
@@ -1705,39 +1777,82 @@ async def start(m: Message):
 
 @router.message(Command("statesync"))
 async def cmd_statesync(m: Message):
-    if not is_admin(m.from_user.id):
-        await m.reply("Команда недоступна.")
-        return
-
-    # /statesync <user_id> [prefer]
     parts = (m.text or "").split()
-    if len(parts) < 2:
-        await m.reply("Использование: /statesync <user_id> [prefer]\nprefer: longer | global | chat (по умолчанию: longer)")
-        return
-    try:
-        target_uid = int(parts[1])
-    except ValueError:
-        await m.reply("user_id должен быть числом")
-        return
-    prefer = parts[2].lower().strip() if len(parts) >= 3 else "longer"
-    if prefer not in ("longer", "global", "chat"):
-        prefer = "longer"
+    mode = parts[1].lower() if len(parts) >= 2 else "help"
+    uid = m.from_user.id
+    cid = m.chat.id
 
-    ensure_player(m.chat.id, target_uid, f"user{target_uid}")
-    msg = resync_user_state(m.chat.id, target_uid, prefer)
-    await m.reply(f"✅ {msg}")
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (uid, cid))
+        row_chat = cur.fetchone()
+        cur.execute("SELECT data FROM states_global WHERE user_id=?", (uid,))
+        row_glob = cur.fetchone()
+    finally:
+        con.close()
+
+    chat_json = row_chat[0] if row_chat else None
+    glob_json = row_glob[0] if row_glob else None
+
+    if mode == "pull":
+        if not glob_json:
+            await m.reply("В global нет состояния — тянуть нечего.")
+            return
+        con = sqlite3.connect(DB_PATH)
+        try:
+            cur = con.cursor()
+            cur.execute(
+                "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
+                (uid, cid, glob_json)
+            )
+            con.commit()
+        finally:
+            con.close()
+        STATES[(cid, uid)] = _user_from_dict(json.loads(glob_json))
+        await m.reply("Синхронизировано: global → chat (и RAM).")
+        return
+
+    if mode == "push":
+        src = chat_json
+        if not src:
+            u_ram = STATES.get((cid, uid))
+            if u_ram:
+                src = json.dumps(_user_to_dict(u_ram), ensure_ascii=False, separators=(",", ":"))
+        if not src:
+            await m.reply("В чате и RAM пусто — нечего пушить.")
+            return
+        con = sqlite3.connect(DB_PATH)
+        try:
+            cur = con.cursor()
+            cur.execute("""
+                INSERT INTO states_global(user_id, data, updated_ts)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    data=excluded.data,
+                    updated_ts=excluded.updated_ts
+            """, (uid, src, int(time.time())))
+            con.commit()
+        finally:
+            con.close()
+        await m.reply("Синхронизировано: chat/RAM → global.")
+        return
+
+    await m.reply("Использование: /statesync pull | /statesync push")
+
 
 
 @router.message(Command("help"))
 async def cmd_help(m: Message):
-    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
-    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/help", m.text or "")
+    # ... ваш существующий текст ...
     await m.reply(
         "Команды:\n"
         "/forge — открыть твою панель с кнопками\n"
         "/create — выбрать предмет и создать\n"
         "/status — показать твой статус\n"
         "/nick НИК — установить или сменить ник\n"
+        "/state_save — сохранить прогресс в облако\n"
+        "/state_apply — применить мой облачный прогресс в этом чате\n"
         "/help — эта подсказка\n\n"
         "Ачивки: отдельное сообщение при +7, +8, +9.\n"
         "Инвентарь: 25 слотов, можно сохранить предмет и вернуться позже.\n"
@@ -1745,6 +1860,7 @@ async def cmd_help(m: Message):
         "Сундуки и ключи: 🔑 Золотой ключ и 🎁 Золотой сундук могут выпадать после точки или слома. "
         "Сундук открывается при наличии ключа.\n"
     )
+
 
 # Глобальный лог ошибок, чтобы видеть падения хэндлеров
 @router.errors()
@@ -1838,54 +1954,43 @@ def _fmt_ts(ts: int) -> str:
 
 @router.message(Command("statecheck"))
 async def cmd_statecheck(m: Message):
-    if not is_admin(m.from_user.id):
-        await m.reply("Команда недоступна.")
-        return
+    uid = m.from_user.id
+    cid = m.chat.id
 
-    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    ensure_player(cid, uid, m.from_user.full_name)
+    u = load_user_state(cid, uid)  # форс подтягивание из глобала
 
-    # Текущее "живое" состояние из RAM
-    u = load_user_state(m.chat.id, m.from_user.id)
-    live_json = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":"))
+    live_json = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":")) if u else ""
 
-    # Что лежит в БД
-    data_g = ""
-    data_c = ""
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        try:
-            cur.execute("SELECT data FROM states_global WHERE user_id=?", (m.from_user.id,))
-            row_g = cur.fetchone()
-            data_g = row_g[0] if row_g else ""
-        except sqlite3.OperationalError:
-            data_g = ""
-
-        try:
-            cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (m.from_user.id, m.chat.id))
-            row_c = cur.fetchone()
-            data_c = row_c[0] if row_c else ""
-        except sqlite3.OperationalError:
-            data_c = ""
+        cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (uid, cid))
+        row_chat = cur.fetchone()
+        cur.execute("SELECT data FROM states_global WHERE user_id=?", (uid,))
+        row_glob = cur.fetchone()
     finally:
         con.close()
 
-    def info(label: str, s: str) -> str:
-        if not s:
-            return f"{label}: —"
-        return f"{label}: len={len(s)} sha1={_sha1(s)}"
+    chat_json = row_chat[0] if row_chat else ""
+    glob_json = row_glob[0] if row_glob else ""
+
+    def sig(s: str) -> str:
+        return f"len={len(s)} sha1={_sha1(s)[:10]}" if s else "EMPTY"
 
     lines = [
         "🔎 StateCheck",
-        f"user_id={m.from_user.id} chat_id={m.chat.id}",
-        info("live (RAM)", live_json),
-        info("states_global", data_g),
-        info("states(chat)", data_c),
+        f"user_id={uid} chat_id={cid}",
+        f"live (RAM): {sig(live_json)}",
+        f"states_global: {sig(glob_json)}",
+        f"states(chat): {sig(chat_json)}",
         "Согласованность:",
-        f"RAM vs global: {'OK' if live_json == data_g and data_g else 'DIFF/EMPTY'}",
-        f"global vs chat: {'OK' if data_g == data_c and data_g else 'DIFF/EMPTY'}",
+        f"RAM vs global: {'OK' if live_json and live_json == glob_json else 'DIFF/EMPTY'}",
+        f"global vs chat: {'OK' if glob_json and glob_json == chat_json else 'DIFF/EMPTY'}",
     ]
     await m.reply("\n".join(lines))
+
+
 
 @router.message(Command("statesave"))
 async def cmd_statesave(m: Message):
@@ -1958,6 +2063,72 @@ async def cmd_lucktop_all(m: Message):
     for i, (name, uid, pct, succ, brok, total) in enumerate(rows, start=1):
         lines.append(f"{i}. {name} — {pct}% (успехов {succ}/{total}, поломок {brok})")
     await m.reply("\n".join(lines))
+
+@router.message(Command("state_save"))
+async def cmd_state_save(m: Message):
+    """
+    Сохранить мой текущий прогресс (из этого чата) в глобальное хранилище states_global.
+    """
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/state_save", m.text or "")
+
+    # Берём live-состояние пользователя (RAM/DB) именно для текущего (chat_id, user_id)
+    u = load_user_state(m.chat.id, m.from_user.id)
+    if not u or (u.item is None and not u.inventory and not u.equipment and not u.stacks):
+        await m.reply("Нечего сохранять: состояние пустое.")
+        return
+
+    data = _user_to_dict(u)
+    try:
+        _save_state_global(m.from_user.id, data)
+    except Exception as e:
+        await m.reply(f"Ошибка при сохранении в облако: {e}")
+        return
+
+    # Небольшой хэш для контроля
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="ignore")
+    import hashlib
+    sha1 = hashlib.sha1(payload).hexdigest()[:10]
+    await m.reply(f"✅ Прогресс сохранён в облако. Хэш: {sha1}")
+
+
+@router.message(Command("state_apply"))
+async def cmd_state_apply(m: Message):
+    """
+    Применить мой глобальный прогресс (states_global) к текущему чату.
+    Перезаписывает states(chat) и RAM для (chat_id, user_id).
+    """
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/state_apply", m.text or "")
+
+    data = _load_state_global(m.from_user.id)
+    if not data:
+        await m.reply("В облаке ничего не найдено. Сначала выполните /state_save в чате, где у вас есть прогресс.")
+        return
+
+    # Преобразуем глобальные данные в локальное состояние и запишем в RAM и таблицу states
+    try:
+        u = _user_from_dict(data)
+    except Exception as e:
+        await m.reply(f"Ошибка разбора облачного состояния: {e}")
+        return
+
+    # Положим в RAM
+    STATES[(m.chat.id, m.from_user.id)] = u
+
+    # Сохраним в таблицу states (персонально для этого чата)
+    try:
+        save_user_state(m.chat.id, m.from_user.id)
+    except Exception as e:
+        await m.reply(f"Ошибка записи в чат-состояние: {e}")
+        return
+
+    # Контрольный хэш
+    payload = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="ignore")
+    import hashlib
+    sha1 = hashlib.sha1(payload).hexdigest()[:10]
+    await m.reply(f"✅ Облачный прогресс применён к этому чату. Хэш: {sha1}")
+
 
 
 @router.message(Command("admin"))
