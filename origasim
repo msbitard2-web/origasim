@@ -703,51 +703,22 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
     if u is not None:
         return u
 
-    # читаем обе копии
+    # читаем обе таблицы
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
         cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
         row_chat = cur.fetchone()
-        cur.execute("SELECT data, updated_ts FROM states_global WHERE user_id=?", (user_id,))
+        cur.execute("SELECT data FROM states_global WHERE user_id=?", (user_id,))
         row_glob = cur.fetchone()
     finally:
         con.close()
 
-    chosen_json = None
-
-    if row_chat and row_chat[0]:
-        # есть копия в чате – используем её и при надобности зеркалим в глобальную
-        chosen_json = row_chat[0]
-        if (not row_glob) or (row_glob and row_glob[0] != row_chat[0]):
-            con = sqlite3.connect(DB_PATH)
-            try:
-                cur = con.cursor()
-
-        # --- глобальное состояние пользователя (для переноса между чатами) ---
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS states_global (
-            user_id     INTEGER PRIMARY KEY,
-            data        TEXT    NOT NULL,
-            updated_ts  INTEGER NOT NULL DEFAULT (strftime('%s','now'))
-        )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_global_ts ON states_global(updated_ts)")
-
-    INSERT INTO states_global(user_id, data, updated_ts)
-    VALUES (?, ?, ?)
-    ON CONFLICT(user_id) DO UPDATE SET
-        data=excluded.data,
-        updated_ts=excluded.updated_ts
-""", (user_id, data, ts))
-                con.commit()
-            finally:
-                con.close()
-
-        # приоритет: сначала global, потом chat
+    # приоритет: сначала global, потом chat
     if row_glob and row_glob[0]:
         chosen_json = row_glob[0]
-        # зеркалим в chat
+
+        # зеркалим в chat, если там пусто/другое
         con = sqlite3.connect(DB_PATH)
         try:
             cur = con.cursor()
@@ -758,9 +729,11 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
             con.commit()
         finally:
             con.close()
+
     elif row_chat and row_chat[0]:
         chosen_json = row_chat[0]
-        # при необходимости заливаем в global
+
+        # при необходимости заливаем/обновляем global
         con = sqlite3.connect(DB_PATH)
         try:
             cur = con.cursor()
@@ -774,9 +747,9 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
             con.commit()
         finally:
             con.close()
+
     else:
         chosen_json = None
-
 
     # разбор/инициализация
     if chosen_json:
@@ -869,29 +842,32 @@ def save_user_state(chat_id: int, user_id: int):
     u = STATES.get(key)
     if u is None:
         return
-
     data = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":"))
-    ts = int(time.time())
 
+    # в states (по чату)
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        # локальная (на чат)
-        cur.execute(
-            "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
-            (user_id, chat_id, data)
-        )
-        # глобальная (на пользователя)
+        cur.execute("REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)", (user_id, chat_id, data))
+        con.commit()
+    finally:
+        con.close()
+
+    # в states_global (глобально)
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
         cur.execute("""
             INSERT INTO states_global(user_id, data, updated_ts)
             VALUES (?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 data=excluded.data,
                 updated_ts=excluded.updated_ts
-        """, (user_id, data, ts))
+        """, (user_id, data, int(time.time())))
         con.commit()
     finally:
         con.close()
+
 
 def _load_state_global(user_id: int) -> Optional[dict]:
     con = sqlite3.connect(DB_PATH)
