@@ -60,104 +60,29 @@ def init_db():
     try:
         cur = con.cursor()
 
-        # --- states: миграция к составному PK (user_id, chat_id) ---
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='states'")
-        has_states = cur.fetchone() is not None
-        if has_states:
-            cur.execute("PRAGMA table_info(states)")
-            cols = cur.fetchall()  # [(cid,name,type,notnull,dflt,pk), ...]
-            pk_cols = [c[1] for c in cols if int(c[5] or 0) > 0]
-            # правильный вариант — два PK-столбца в порядке: user_id, chat_id
-            if pk_cols != ["user_id", "chat_id"]:
-                # пересоздаём корректно
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS states_new (
-                        user_id   INTEGER NOT NULL,
-                        chat_id   INTEGER NOT NULL,
-                        data      TEXT    NOT NULL,
-                        PRIMARY KEY (user_id, chat_id)
-                    )
-                """)
-                # переносим данные (что есть)
-                try:
-                    cur.execute("""
-                        INSERT OR REPLACE INTO states_new (user_id, chat_id, data)
-                        SELECT user_id, chat_id, data FROM states
-                    """)
-                except Exception:
-                    # если старой колонке chat_id вдруг нет — создаём одну запись на чат=0
-                    cur.execute("""
-                        INSERT OR REPLACE INTO states_new (user_id, chat_id, data)
-                        SELECT user_id, 0 AS chat_id, data FROM states
-                    """)
-                cur.execute("DROP TABLE states")
-                cur.execute("ALTER TABLE states_new RENAME TO states")
-        else:
-            # первая инициализация
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS states (
-                    user_id   INTEGER NOT NULL,
-                    chat_id   INTEGER NOT NULL,
-                    data      TEXT    NOT NULL,
-                    PRIMARY KEY (user_id, chat_id)
-                )
-            """)
+        # --- базовые состояния (по чатам) ---
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS states (
+            user_id   INTEGER NOT NULL,
+            chat_id   INTEGER NOT NULL,
+            data      TEXT    NOT NULL,
+            PRIMARY KEY (user_id, chat_id)
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_user ON states(user_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_chat ON states(chat_id)")
 
-        # --- глобальное состояние пользователя (для переноса между чатами) ---
+        # --- глобальные состояния (один на user_id) ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS states_global (
             user_id     INTEGER PRIMARY KEY,
             data        TEXT    NOT NULL,
-            updated_ts  INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            updated_ts  INTEGER NOT NULL
         )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_states_global_ts ON states_global(updated_ts)")
 
-
-        # глобальное состояние пользователя (единое для всех чатов)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS states_global (
-            user_id INTEGER PRIMARY KEY,
-            data    TEXT    NOT NULL
-        )
-        """)
-        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_states_global_user ON states_global(user_id)")
-
-
-        # --- глобальное состояние игрока (единое для всех чатов) ---
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS states_global (
-            user_id INTEGER PRIMARY KEY,
-            data    TEXT    NOT NULL
-        )
-        """)
-        # Миграция: если states_global пуста — переносим слепки из states
-        cur.execute("SELECT COUNT(*) FROM states_global")
-        sg_empty = (cur.fetchone() or (0,))[0] == 0
-        if sg_empty:
-            cur.execute("SELECT user_id, data FROM states")
-            rows = cur.fetchall()
-            best_by_user: Dict[int, str] = {}
-            for uid, data in rows:
-                data = data or ""
-                prev = best_by_user.get(uid, "")
-                if len(data) > len(prev):
-                    best_by_user[uid] = data
-            for uid, data in best_by_user.items():
-                try:
-                    cur.execute(
-                        "INSERT OR IGNORE INTO states_global(user_id, data) VALUES (?, ?)",
-                        (uid, data)
-                    )
-                except sqlite3.IntegrityError:
-                    pass
-
-
-
-        # индексы для states (на случай больших таблиц)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_user_chat ON states(user_id, chat_id)")
-
-        # --- остальные таблицы как были ---
+        # --- логи апгрейдов ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS upgrades (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,7 +101,7 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_to9 ON upgrades(item_name, to_lvl)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_user ON upgrades(user_id)")
 
-        # сундуки
+        # --- сундуки ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS chest_rewards (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -190,7 +115,7 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_ts ON chest_rewards(ts)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_user ON chest_rewards(user_id)")
 
-        # никнеймы (legacy) + глобальные игроки/членство
+        # --- устаревшая локальная таблица игроков (для миграции) ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS players (
             chat_id       INTEGER NOT NULL,
@@ -204,6 +129,7 @@ def init_db():
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_chat_nick ON players(chat_id, nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_seen ON players(chat_id, last_seen_ts DESC)")
 
+        # --- глобальные игроки и присутствие по чатам ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS players_global (
             user_id      INTEGER PRIMARY KEY,
@@ -226,7 +152,7 @@ def init_db():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_chat_seen ON memberships(chat_id, last_seen_ts DESC)")
 
-        # лучший ап по чату
+        # --- лучшие достижения ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS best_achievements (
             user_id   INTEGER NOT NULL,
@@ -239,7 +165,7 @@ def init_db():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_best_level ON best_achievements(chat_id, level DESC)")
 
-        # аудит
+        # --- аудит событий ---
         cur.execute("""
         CREATE TABLE IF NOT EXISTS audit_events (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -247,15 +173,15 @@ def init_db():
             chat_id    INTEGER NOT NULL,
             user_id    INTEGER NOT NULL,
             user_name  TEXT    NOT NULL,
-            kind       TEXT    NOT NULL,
-            action     TEXT    NOT NULL,
-            payload    TEXT    NOT NULL
+            kind       TEXT    NOT NULL, -- 'command' | 'callback'
+            action     TEXT    NOT NULL, -- название команды или Action из callback
+            payload    TEXT    NOT NULL  -- полный текст сообщения/данные callback
         )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_user_ts ON audit_events(user_id, ts DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_chat_ts ON audit_events(chat_id, ts DESC)")
 
-        # миграция с legacy players -> global/memberships (однократно)
+        # --- миграция со старой players -> players_global/memberships (если нужно) ---
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='players'")
         has_legacy = cur.fetchone() is not None
         if has_legacy:
@@ -264,7 +190,10 @@ def init_db():
             if empty:
                 cur.execute("""
                     INSERT OR IGNORE INTO players_global(user_id, nickname, created_ts, last_seen_ts)
-                    SELECT user_id, MIN(nickname), MIN(created_ts), MAX(last_seen_ts)
+                    SELECT user_id,
+                           MIN(nickname),
+                           MIN(created_ts),
+                           MAX(last_seen_ts)
                     FROM players
                     GROUP BY user_id
                 """)
@@ -794,7 +723,17 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
             con = sqlite3.connect(DB_PATH)
             try:
                 cur = con.cursor()
-cur.execute("""
+
+        # --- глобальное состояние пользователя (для переноса между чатами) ---
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS states_global (
+            user_id     INTEGER PRIMARY KEY,
+            data        TEXT    NOT NULL,
+            updated_ts  INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_global_ts ON states_global(updated_ts)")
+
     INSERT INTO states_global(user_id, data, updated_ts)
     VALUES (?, ?, ?)
     ON CONFLICT(user_id) DO UPDATE SET
