@@ -911,7 +911,6 @@ def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
                         item_name: str, from_lvl: int, to_lvl: int,
                         mode: str, roll: int, chance: int) -> None:
     # 1) Запись в БД
-    log.info("SAVE STATE user_id=%s chat_id=%s len=%s", user_id, chat_id, len(data))
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
@@ -2945,10 +2944,10 @@ async def callbacks(cq: CallbackQuery):
                     u.stats.success += 1
                     save_user_state(chat_id, owner_id)
 
-                    # обновим личный рекорд в этом чате (если побили)
+                    # обновим личный рекорд
                     _ = maybe_update_best(chat_id, user_id, u.item.name, next_level)
 
-                    # логируем удачу (+ отправка в админ-лог при наличии)
+                    # лог удачного апа
                     log_upgrade_success(
                         chat_id=chat_id,
                         user_id=user_id,
@@ -2961,7 +2960,10 @@ async def callbacks(cq: CallbackQuery):
                         chance=chance
                     )
 
+                    # сообщение для панели
                     msg = f"Усиление предмета +{cur} {u.item.name} до +{next_level} {u.item.name} прошло удачно!"
+
+                    # анонс при +7/8/9
                     if next_level in (7, 8, 9):
                         try:
                             await cq.message.answer(f"{name} успешно усилил {u.item.name} на +{next_level}")
@@ -2976,27 +2978,34 @@ async def callbacks(cq: CallbackQuery):
                         )
                         msg += f"\n\nТакже выпало: {pretty}"
 
+                    # обновляем панель ОДИН РАЗ и выходим
+                    panel_body = f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}"
                     await schedule_edit(
                         cq.message,
-                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
+                        text=panel_body,
                         reply_markup=kb_main(owner_id, u),
                     )
+                    return
 
                 else:
                     if user_id in ADMIN_IDS:
-                        await safe_answer(cq, f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100", show_alert=True)
+                        await safe_answer(
+                            cq,
+                            f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100",
+                            show_alert=True
+                        )
                     else:
                         await safe_answer(cq, "Сломалось")
 
                     u.stats.broken += 1
-
                     cur_name = u.item.name
                     cur_level = u.item.level
 
-                    # только помечаем слом
+                    # помечаем слом
                     u.item.alive = False
                     save_user_state(chat_id, owner_id)
 
+                    # анонс при сломе +7+
                     if cur_level >= 7:
                         try:
                             await cq.message.answer(f"{name} сломал +{cur_level} {cur_name}")
@@ -3007,18 +3016,25 @@ async def callbacks(cq: CallbackQuery):
 
                     drops = _maybe_stack_drop(u, chat_id, owner_id, name)
                     if drops:
-                        pretty = ", ".join(["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops])
+                        pretty = ", ".join(
+                            ["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops]
+                        )
                         msg += f"\n\nТакже выпало: {pretty}"
 
+                    # обновляем панель ОДИН РАЗ и выходим
+                    panel_body = f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}"
                     await schedule_edit(
                         cq.message,
-                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
-                        reply_markup=kb_broken(owner_id),  # возвращаем меню выбора
+                        text=panel_body,
+                        reply_markup=kb_broken(owner_id),
                     )
+                    return
 
             finally:
                 u.busy = False
         return
+
+
 
     await safe_answer(cq, "Ок")
 
