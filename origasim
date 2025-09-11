@@ -160,6 +160,13 @@ def init_db():
             last_seen_ts INTEGER NOT NULL
         )
         """)
+
+        # добавить class_name в players_global при необходимости
+        cur.execute("PRAGMA table_info(players_global)")
+        cols = [c[1] for c in cur.fetchall()]
+        if "class_name" not in cols:
+            cur.execute("ALTER TABLE players_global ADD COLUMN class_name TEXT")
+
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_global_nick ON players_global(nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_global_seen ON players_global(last_seen_ts DESC)")
 
@@ -525,6 +532,129 @@ CATEGORIES = {
     "Сапоги":      [BOOTS, DARK_BOOTS],
     "Перчатки":    [GLOVES, DARK_GLOVES],
 }
+
+# --- классы игроков ---
+CLASS_KNIGHT      = "Рыцарь"
+CLASS_RANGER      = "Рейнджер"
+CLASS_MAGE        = "Маг"
+CLASS_ASSASSIN    = "Ассасин"
+CLASS_SUMMONER    = "Призыватель"
+
+CLASS_NAMES = [CLASS_KNIGHT, CLASS_RANGER, CLASS_MAGE, CLASS_ASSASSIN, CLASS_SUMMONER]
+
+# Полный список предметов для удобной фильтрации
+ALL_ITEMS = set()
+for _lst in CATEGORIES.values():
+    ALL_ITEMS.update(_lst)
+ALL_ITEMS.update({DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD})
+
+# Пока всем можно все — оставим как дефолт.
+# Когда пришлёшь ограничения, заполним тут по классам.
+# --- классы игроков (оставить как есть выше) ---
+# CLASS_KNIGHT, CLASS_RANGER, CLASS_MAGE, CLASS_ASSASSIN, CLASS_SUMMONER
+
+# Разрешённые к НОШЕНИЮ предметы (точить можно любые — это ниже отдельно)
+CLASS_ALLOWED: Dict[str, Set[str]] = {
+    CLASS_KNIGHT: {
+        # оружие
+        HALBERD, TWO_HANDED_SWORD, BROAD_SWORD, ARONDI, IFRIT_SWORD,
+        # броня/экип
+        ARMOR, CHAIN_ARMOR, SHIELD, WINGS, HELMET, GLOVES, BOOTS,
+        # легендарки
+        DAMASCUS_HALBERD,
+    },
+    CLASS_RANGER: {
+        ELF_BOW, BROAD_SWORD, GNOME_GUN, ARONDI, IFRIT_SWORD,
+        CHAIN_ARMOR, SHIELD, WINGS, HELMET, GLOVES, BOOTS,
+    },
+    CLASS_MAGE: {
+        ELF_SWORD, BROAD_SWORD, ANGLAHEL, ARONDI, IFRIT_SWORD,
+        CHAIN_ARMOR, SHIELD, WINGS, HELMET, GLOVES, BOOTS,
+    },
+    CLASS_ASSASSIN: {
+        HELL_KATARS, BLOOD_JAMADHARS,
+        DARK_ARMOR, DARK_MASK, DARK_GLOVES, DARK_BOOTS,
+        WINGS,  # плащ доступен всем
+    },
+    CLASS_SUMMONER: {
+        ORB_SUMMONER, ORB_ZEPHYROS, BROAD_SWORD, IFRIT_SWORD,
+        CHAIN_ARMOR, SHIELD, WINGS, HELMET, GLOVES, BOOTS,
+    },
+}
+
+# запрещённые сочетания щита с конкретным оружием
+KNIGHT_NO_SHIELD_WEAPONS = {HALBERD, DAMASCUS_HALBERD}
+RANGER_NO_SHIELD_WEAPONS = {ELF_BOW}
+SUMMONER_NO_SHIELD_WEAPONS = {ORB_SUMMONER, ORB_ZEPHYROS}
+
+def _shield_combo_allowed(class_name: Optional[str], weapon_name: Optional[str]) -> bool:
+    if not class_name or not weapon_name:
+        return True
+    if class_name == CLASS_KNIGHT and weapon_name in KNIGHT_NO_SHIELD_WEAPONS:
+        return False
+    if class_name == CLASS_RANGER and weapon_name in RANGER_NO_SHIELD_WEAPONS:
+        return False
+    if class_name == CLASS_SUMMONER and weapon_name in SUMMONER_NO_SHIELD_WEAPONS:
+        return False
+    return True
+
+def items_to_unequip_for_class(u: UserState, new_class: Optional[str], *, drop_all: bool) -> List[Tuple[str, ItemState]]:
+    to_drop: List[Tuple[str, ItemState]] = []
+    for slot in ALL_SLOTS:
+        it = u.equipment.get(slot)
+        if not it:
+            continue
+        if drop_all:
+            to_drop.append((slot, it))
+            continue
+        if not is_item_allowed_for_class(new_class, it.name):
+            to_drop.append((slot, it))
+
+    if not drop_all:
+        weapon = u.equipment.get(SLOT_WEAPON)
+        shield = u.equipment.get(SLOT_GEAR)
+        if weapon and shield and shield.name == SHIELD and not _shield_combo_allowed(new_class, weapon.name):
+            if (SLOT_GEAR, shield) not in to_drop:
+                to_drop.append((SLOT_GEAR, shield))
+    return to_drop
+
+
+def is_valid_class(name: Optional[str]) -> bool:
+    return name in CLASS_NAMES
+
+def get_player_class(user_id: int) -> Optional[str]:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT class_name FROM players_global WHERE user_id=?", (user_id,))
+        row = cur.fetchone()
+        return row[0] if row and row[0] else None
+    finally:
+        con.close()
+
+def set_player_class(user_id: int, class_name: str) -> Optional[str]:
+    if not is_valid_class(class_name):
+        return "Неизвестный класс"
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        now = int(time.time())
+        cur.execute("""
+            INSERT INTO players_global(user_id, nickname, created_ts, last_seen_ts, class_name)
+            VALUES (?, COALESCE((SELECT nickname FROM players_global WHERE user_id=?), ?), ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET class_name=excluded.class_name, last_seen_ts=excluded.last_seen_ts
+        """, (user_id, user_id, f"user{user_id}", now, now, class_name))
+        con.commit()
+        return None
+    finally:
+        con.close()
+
+def is_item_allowed_for_class(class_name: Optional[str], item_name: str) -> bool:
+    if not class_name or class_name not in CLASS_ALLOWED:
+        # если класс не выбран — пока нельзя, будем требовать выбор класса
+        return False
+    return item_name in CLASS_ALLOWED[class_name]
+
 
 
 # --- слоты экипировки ---
@@ -1452,11 +1582,24 @@ def kb_create_menu(owner_id: int) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="📦 Инвентарь", callback_data=f"u:{owner_id}:inv:open:0")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
+def kb_class_select(owner_id: int) -> InlineKeyboardMarkup:
+    rows = []
+    code = {"kn": CLASS_KNIGHT, "ra": CLASS_RANGER, "mg": CLASS_MAGE, "as": CLASS_ASSASSIN, "sm": CLASS_SUMMONER}
+    for k, v in code.items():
+        rows.append([InlineKeyboardButton(text=v, callback_data=f"u:{owner_id}:class:set:{k}")])
+    rows.append([InlineKeyboardButton(text="⬅ К панели", callback_data=f"u:{owner_id}:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def decode_class_code(code: str) -> Optional[str]:
+    return {
+        "kn": CLASS_KNIGHT, "ra": CLASS_RANGER, "mg": CLASS_MAGE, "as": CLASS_ASSASSIN, "sm": CLASS_SUMMONER
+    }.get(code)
+
 
 def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
     cats = list(CATEGORIES.keys())
     cat_index = max(0, min(cat_index, len(cats) - 1))
-    items = CATEGORIES[cats[cat_index]]
+    items = CATEGORIES[cats[cat_index]]  # <-- без фильтра по классу
 
     def code_for(name: str) -> str:
         if name == HALBERD:          return "h"
@@ -1536,6 +1679,10 @@ def code_for_item(name: str) -> str:
 
 def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
+
+    # если класс не выбран — первая кнопка предлагаем выбрать
+    if not get_player_class(owner_id):
+        rows.append([InlineKeyboardButton(text="🎯 Выбрать класс", callback_data=f"u:{owner_id}:class:choose")])
 
     if u.item and u.item.alive:
         if u.item.level < MAX_LEVEL:
@@ -1670,64 +1817,79 @@ def kb_equipment(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="⬅ Вернуться к панели", callback_data=f"u:{owner_id}:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-def equip_from_inventory(u: UserState, inv_idx: int) -> Tuple[bool, str]:
+def equip_from_inventory(u: UserState, inv_idx: int, owner_id: int) -> Tuple[bool, str]:
     if inv_idx < 0 or inv_idx >= len(u.inventory):
         return False, "Нет такого слота в инвентаре"
     it = u.inventory[inv_idx]
     if not it.alive:
         return False, "Предмет сломан — его нельзя надеть"
+    # КЛАСС
+    pclass = get_player_class(owner_id)
+    if not is_item_allowed_for_class(pclass, it.name):
+        return False, "Этот предмет не подходит твоему классу"
     slot = slot_for_item(it.name)
+    pclass = get_player_class(owner_id)
+    if slot == SLOT_WEAPON:
+        cur_shield = u.equipment.get(SLOT_GEAR)
+        if cur_shield and cur_shield.name == SHIELD and not _shield_combo_allowed(pclass, it.name):
+            return False, "Этот класс не может носить выбранное оружие вместе со щитом"
+    if slot == SLOT_GEAR and it.name == SHIELD:
+        cur_weapon = u.equipment.get(SLOT_WEAPON)
+        if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
+            return False, "Этот класс не может носить щит с выбранным оружием"
     if not slot:
         return False, "Этот предмет нельзя надеть"
-
     cur = u.equipment.get(slot)
     need_space = 1 if cur else 0
     if len(u.inventory) - 1 + need_space > u.inv_capacity:
         return False, "Нет места в инвентаре для замены"
-
     chosen = u.inventory.pop(inv_idx)
     if cur:
         u.inventory.append(cur)
     u.equipment[slot] = chosen
     return True, f"Надето: {item_label(chosen)}"
 
-def unequip_to_inventory(u: UserState, slot: str) -> Tuple[bool, str]:
-    if slot not in ALL_SLOTS:
+def unequip_to_inventory(u: UserState, slot_name: Optional[str]) -> Tuple[bool, str]:
+    if not slot_name or slot_name not in u.equipment:
         return False, "Неизвестный слот"
-    cur = u.equipment.get(slot)
-    if not cur:
+    it = u.equipment.get(slot_name)
+    if not it:
         return False, "В этом слоте ничего нет"
     if len(u.inventory) >= u.inv_capacity:
         return False, "Инвентарь полон"
-    u.inventory.append(cur)
-    u.equipment[slot] = None
-    return True, f"Снято: {item_label(cur)}"
+    u.equipment[slot_name] = None
+    u.inventory.append(it)
+    return True, f"Снят: {item_label(it)}"
 
-def equip_current_item(u: UserState) -> Tuple[bool, str]:
-    """
-    Надеть предмет, который сейчас в руках (u.item), в соответствующий слот,
-    при этом предмет из слота переезжает В РУКИ (своп).
-    Инвентарь не используется.
-    """
+
+def equip_current_item(u: UserState, owner_id: int) -> Tuple[bool, str]:
     if u.item is None:
         return False, "В руках нет предмета"
     if not u.item.alive:
         return False, "Сломанный предмет нельзя надеть"
 
+    pclass = get_player_class(owner_id)
+
+    # запрет на щитовые комбинации
+    slot = slot_for_item(u.item.name)
+    if slot == SLOT_WEAPON:
+        cur_shield = u.equipment.get(SLOT_GEAR)
+        if cur_shield and cur_shield.name == SHIELD and not _shield_combo_allowed(pclass, u.item.name):
+            return False, "Этот класс не может носить выбранное оружие вместе со щитом"
+    if slot == SLOT_GEAR and u.item.name == SHIELD:
+        cur_weapon = u.equipment.get(SLOT_WEAPON)
+        if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
+            return False, "Этот класс не может носить щит с выбранным оружием"
+    if not is_item_allowed_for_class(pclass, u.item.name):
+        return False, "Этот предмет не подходит твоему классу"
     slot = slot_for_item(u.item.name)
     if not slot:
         return False, "Этот предмет нельзя надеть"
-
-    # запомним «шаблон» — пригодится для кнопки «взять такой же»
     u.last_item_template = u.item.name
-
     putting_on = u.item
     cur_in_slot = u.equipment.get(slot)
-
-    # своп: то, что было в слоте, идёт в руки; то, что в руках, — в слот
     u.equipment[slot] = putting_on
-    u.item = cur_in_slot  # может стать None, если слот был пуст
-
+    u.item = cur_in_slot
     if cur_in_slot:
         return True, f"Переодето: {item_label(putting_on)} ⇄ {item_label(cur_in_slot)}"
     else:
@@ -1759,12 +1921,20 @@ def _equipment_summary(u: UserState) -> str:
 
 
 
-def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None) -> str:
-    core = f"Игрок: {user_name}\n{fmt_state(u)}\n{fmt_stats(u)}"
+def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None,
+               player_class: Optional[str] = None, owner_id: Optional[int] = None) -> str:
+    if player_class is None and owner_id is not None:
+        try:
+            player_class = get_player_class(owner_id)
+        except Exception:
+            player_class = None
+    cls_line = f"Класс: {player_class}" if player_class else "Класс: не выбран"
+    core = f"Игрок: {user_name}\n{cls_line}\n{fmt_state(u)}\n{fmt_stats(u)}"
     eq = _equipment_summary(u)
     if best_text:
         return f"{core}\n{best_text}\n\nЭкипировка:\n{eq}"
     return f"{core}\n\nЭкипировка:\n{eq}"
+
 
 # ---------- router ----------
 router = Router()
@@ -1797,7 +1967,10 @@ async def cmd_help(m: Message):
         "/forge — открыть твою панель с кнопками\n"
         "/create — выбрать предмет и создать\n"
         "/nick НИК — установить или сменить ник\n"
+        "/class — выбрать или сменить класс персонажа\n"
         "/help — эта подсказка\n\n"
+        
+
         "Ачивки: отдельное сообщение при +7, +8, +9.\n"
         "Инвентарь: 25 слотов, можно сохранить предмет и вернуться позже.\n"
         "Разделы: Оружия, Доспехи, Снаряжение, Плащи, Шлемы, Сапоги, Перчатки.\n"
@@ -1849,23 +2022,38 @@ async def cmd_forge(m: Message):
 
     u = load_user_state(m.chat.id, m.from_user.id)
 
-    # Если хочешь просто логировать пустой предмет — блок обязан быть ИНДЕНТИРОВАН:
     if u.item is None:
         log.warning(
             "Empty state on /forge: chat_id=%s user_id=%s (maybe new chat or migrated?)",
             m.chat.id, m.from_user.id
         )
 
-    owner = m.from_user.id
-    markup = kb_main(owner, u) if u.item else kb_create_menu(owner)
+    # ✅ используем owner_id везде
+    owner_id = m.from_user.id
+    markup = kb_main(owner_id, u) if u.item else kb_create_menu(owner_id)
     name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
-    best = fmt_best(m.chat.id, owner)
-    await m.reply(panel_text(name, u, best_text=best), reply_markup=markup)
+    best = fmt_best(m.chat.id, owner_id)
+    # panel_text сам подтянет класс по owner_id
+    await m.reply(panel_text(name, u, best_text=best, owner_id=owner_id), reply_markup=markup)
+
+@router.message(Command("class"))
+async def cmd_class(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/class", m.text or "")
+    cur = get_player_class(m.from_user.id)
+    if cur:
+        await m.reply(f"Текущий класс: {cur}\nВыбрать другой?", reply_markup=kb_class_select(m.from_user.id))
+    else:
+        await m.reply("Выбери класс:", reply_markup=kb_class_select(m.from_user.id))
+
+
 
 @router.message(Command("create"))
 async def cmd_create(m: Message):
     ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
     log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/create", m.text or "")
+
+    pclass = get_player_class(m.from_user.id)
 
     u = load_user_state(m.chat.id, m.from_user.id)
     if u.item and u.item.alive:
@@ -1873,14 +2061,12 @@ async def cmd_create(m: Message):
         best = fmt_best(m.chat.id, m.from_user.id)
         await m.reply(
             "Сначала сохраните текущий предмет в инвентарь или удалите его.\n\n"
-            + panel_text(name, u, best_text=best),
+            + panel_text(name, u, best_text=best, owner_id=owner_id),
             reply_markup=kb_main(m.from_user.id, u),
         )
         return
 
     await m.reply("Выбери раздел:", reply_markup=kb_create_menu(m.from_user.id))
-
-
 
 @router.message(Command("status"))
 async def cmd_status(m: Message):
@@ -1890,7 +2076,9 @@ async def cmd_status(m: Message):
     markup = kb_main(m.from_user.id, u) if u.item else kb_create_menu(m.from_user.id)
     name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
     best = fmt_best(m.chat.id, m.from_user.id)
-    await m.reply(panel_text(name, u, best_text=best), reply_markup=markup)
+    pclass = get_player_class(m.from_user.id)
+    await m.reply(panel_text(name, u, best_text=best, owner_id=owner_id), reply_markup=markup)
+
 
 def _fmt_ts(ts: int) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
@@ -2355,14 +2543,77 @@ async def callbacks(cq: CallbackQuery):
         await safe_answer(cq, "Подождите, идёт обработка…")
         return
 
+    # --- CLASS ---
+    if action == "class":
+        class_sub = (mode or "")  # "choose" | "set"
+        if class_sub == "choose":
+            await schedule_edit(
+                cq.message,
+                text="Выбери класс:",
+                reply_markup=kb_class_select(owner_id)
+            )
+            await safe_answer(cq, "Класс")
+            return
+
+        elif class_sub == "set":
+            if len(parts) < 5:
+                await safe_answer(cq, "Нет кода класса", show_alert=True)
+                return
+            cls = decode_class_code(parts[4])
+            if not cls:
+                await safe_answer(cq, "Неизвестный класс", show_alert=True)
+                return
+
+            current = get_player_class(owner_id)
+            drop_all = current is None  # первый выбор класса — снимаем всё
+
+            to_drop = items_to_unequip_for_class(u, cls, drop_all=drop_all)
+            need_slots = len(to_drop)
+            free_slots = u.inv_capacity - len(u.inventory)
+            if need_slots > free_slots:
+                await safe_answer(
+                    cq,
+                    f"Не хватает места в инвентаре для смены класса.\n"
+                    f"Нужно слотов: {need_slots}, свободно: {free_slots}.",
+                    show_alert=True,
+                )
+                return
+
+            err = set_player_class(owner_id, cls)
+            if err:
+                await safe_answer(cq, f"Не получилось: {err}", show_alert=True)
+                return
+
+            for slot, it in to_drop:
+                u.equipment[slot] = None
+                u.inventory.append(it)
+
+            save_user_state(chat_id, owner_id)
+
+            await safe_answer(cq, f"Класс выбран: {cls}" + (", неподходящая экипировка снята" if to_drop else ""))
+            await schedule_edit(
+                cq.message,
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
+                reply_markup=kb_main(owner_id, u) if u.item else kb_create_menu(owner_id),
+            )
+            return
+
+        else:
+            await schedule_edit(cq.message, text="Выбери класс:", reply_markup=kb_class_select(owner_id))
+            await safe_answer(cq, "Класс")
+            return
+
     if action == "back":
+        # вернуться к основной панели
+        pclass = get_player_class(owner_id)
         await schedule_edit(
             cq.message,
-            text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+            text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
             reply_markup=kb_main(owner_id, u) if u.item else kb_create_menu(owner_id),
         )
         await safe_answer(cq, "Панель")
         return
+
 
     if action == "choose":
         # предупреждаем, если у игрока в руках живой предмет ниже +9
@@ -2382,7 +2633,6 @@ async def callbacks(cq: CallbackQuery):
         return
 
     if action == "getnew":
-        # Выдать такой же предмет, который был выбран до неудачной проточки
         if not u.item:
             await safe_answer(cq, "Предмет не выбран. Выбери предмет в меню.", show_alert=True)
             await schedule_edit(
@@ -2392,25 +2642,26 @@ async def callbacks(cq: CallbackQuery):
             )
             return
 
-        prev_name = u.item.name  # даже если сломан, имя есть
+        prev_name = u.item.name
         base_lvl = initial_level_for(prev_name)
 
         u.busy = True
         try:
             await safe_answer(cq, "Выдаю новый…")
-            # заменяем текущий предмет на новый базового уровня
             u.item = ItemState(name=prev_name, level=base_lvl, alive=True)
-            u.stats.attempts += 1  # как и при обычном создании
+            u.stats.attempts += 1
             save_user_state(chat_id, owner_id)
 
+            pclass = get_player_class(owner_id)
             await schedule_edit(
                 cq.message,
-                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
                 reply_markup=kb_main(owner_id, u),
             )
         finally:
             u.busy = False
         return
+
 
     # ---- дальше оставь твои существующие ветки: 'crcat', 'cr', 'st', 'item', 'inv', 'chest', 'gear', 'up' ----
 
@@ -2418,10 +2669,13 @@ async def callbacks(cq: CallbackQuery):
     if action == "crcat":
         if u.item and u.item.alive:
             await safe_answer(cq, "Сначала сохраните текущий предмет в инвентарь или удалите его", show_alert=True)
+            return
+        if not get_player_class(owner_id):
+            await safe_answer(cq, "Сначала выбери класс", show_alert=True)
             await schedule_edit(
                 cq.message,
-                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
-                reply_markup=kb_main(owner_id, u),
+                text="Выбери класс:",
+                reply_markup=kb_class_select(owner_id),
             )
             return
 
@@ -2438,6 +2692,7 @@ async def callbacks(cq: CallbackQuery):
         )
         return
 
+
     if action == "cr":
         # Разрешённые коды для создания
         if mode not in (
@@ -2451,59 +2706,32 @@ async def callbacks(cq: CallbackQuery):
             return
 
         # Маппинг код -> имя предмета
-        if mode == "h":
-            item_name = HALBERD
-        elif mode == "a":
-            item_name = ARMOR
-        elif mode == "w":
-            item_name = WINGS
-        elif mode == "helmet":
-            item_name = HELMET
-        elif mode == "boots":
-            item_name = BOOTS
-        elif mode == "gloves":
-            item_name = GLOVES
-        elif mode == "ts":
-            item_name = TWO_HANDED_SWORD
-        elif mode == "shield":
-            item_name = SHIELD
-        elif mode == "bow":
-            item_name = ELF_BOW
-        elif mode == "katars":
-            item_name = HELL_KATARS
-        elif mode == "esword":
-            item_name = ELF_SWORD
-        elif mode == "dhal":
-            item_name = DAMASCUS_HALBERD
-        elif mode == "jam":
-            item_name = JAMADHARS
-        elif mode == "ifrit":
-            item_name = IFRIT_SWORD
-        elif mode == "orb":
-            item_name = ORB_SUMMONER
-        elif mode == "bs":
-            item_name = BROAD_SWORD
-        elif mode == "chain":
-            item_name = CHAIN_ARMOR
-        elif mode == "dark_arm":
-            item_name = DARK_ARMOR
-        elif mode == "dark_mask": 
-            item_name = DARK_MASK
-        elif mode == "dark_gloves": 
-            item_name = DARK_GLOVES
-        elif mode == "dark_boots":
-            item_name = DARK_BOOTS
-
-        elif mode == "gnome_gun":  
-             item_name = GNOME_GUN
-        elif mode == "anglahel":  
-             item_name = ANGLAHEL
-        elif mode == "arondi":   
-             item_name = ARONDI
-        elif mode == "bjam":      
-             item_name = BLOOD_JAMADHARS
-        elif mode == "orb_zef":   
-             item_name = ORB_ZEPHYROS
+        if mode == "h":            item_name = HALBERD
+        elif mode == "a":          item_name = ARMOR
+        elif mode == "w":          item_name = WINGS
+        elif mode == "helmet":     item_name = HELMET
+        elif mode == "boots":      item_name = BOOTS
+        elif mode == "gloves":     item_name = GLOVES
+        elif mode == "ts":         item_name = TWO_HANDED_SWORD
+        elif mode == "shield":     item_name = SHIELD
+        elif mode == "bow":        item_name = ELF_BOW
+        elif mode == "katars":     item_name = HELL_KATARS
+        elif mode == "esword":     item_name = ELF_SWORD
+        elif mode == "dhal":       item_name = DAMASCUS_HALBERD
+        elif mode == "jam":        item_name = JAMADHARS
+        elif mode == "ifrit":      item_name = IFRIT_SWORD
+        elif mode == "orb":        item_name = ORB_SUMMONER
+        elif mode == "bs":         item_name = BROAD_SWORD
+        elif mode == "chain":      item_name = CHAIN_ARMOR
+        elif mode == "dark_arm":   item_name = DARK_ARMOR
+        elif mode == "dark_mask":  item_name = DARK_MASK
+        elif mode == "dark_gloves":item_name = DARK_GLOVES
+        elif mode == "dark_boots": item_name = DARK_BOOTS
+        elif mode == "gnome_gun":  item_name = GNOME_GUN
+        elif mode == "anglahel":   item_name = ANGLAHEL
+        elif mode == "arondi":     item_name = ARONDI
+        elif mode == "bjam":       item_name = BLOOD_JAMADHARS
+        elif mode == "orb_zef":    item_name = ORB_ZEPHYROS
         else:
             item_name = HALBERD
 
@@ -2518,7 +2746,7 @@ async def callbacks(cq: CallbackQuery):
 
             await schedule_edit(
                 cq.message,
-                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
                 reply_markup=kb_main(owner_id, u),
             )
         finally:
@@ -2528,7 +2756,8 @@ async def callbacks(cq: CallbackQuery):
     # ▲▲▲ ВНУТРИ callbacks ▲▲▲
 
     if action == "st":
-        text = panel_text(name, u, best_text=fmt_best(chat_id, owner_id))
+        pclass = get_player_class(owner_id)
+        text = panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)
         markup = kb_main(owner_id, u) if u.item else kb_create_menu(owner_id)
         key_msg = (cq.message.chat.id, cq.message.message_id)
         if MSG_CACHE.get(key_msg) == (text, _markup_signature(markup)):
@@ -2538,15 +2767,16 @@ async def callbacks(cq: CallbackQuery):
         await schedule_edit(cq.message, text=text, reply_markup=markup)
         return
 
+
     if action == "item":
-        sub = mode  # dropask | drop
-        if sub == "dropask":
+        item_sub = (mode or "")
+        if item_sub == "dropask":
             if not (u.item and u.item.alive):
                 await safe_answer(cq, "Удалять нечего", show_alert=True)
                 return
             # показываем подтверждение в ЭТОМ ЖЕ сообщении
             text = (f"Удалить текущий предмет: {u.item.name} +{u.item.level}?\n\n"
-                    f"{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}")
+                    f"{panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)}")
             await schedule_edit(
                 cq.message,
                 text=text,
@@ -2555,7 +2785,7 @@ async def callbacks(cq: CallbackQuery):
             await safe_answer(cq, "Подтвердите удаление…")
             return
 
-        if sub == "drop":
+        if item_sub == "drop":
             if not u.item:
                 await safe_answer(cq, "Предмет уже удалён", show_alert=True)
                 return
@@ -2564,7 +2794,7 @@ async def callbacks(cq: CallbackQuery):
             save_user_state(chat_id, owner_id)
             await schedule_edit(
                 cq.message,
-                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
                 reply_markup=kb_create_menu(owner_id),  # вернулись к меню выбора
             )
             await safe_answer(cq, f"Удалено: {removed.name} +{removed.level}")
@@ -2660,7 +2890,7 @@ async def callbacks(cq: CallbackQuery):
                 save_user_state(chat_id, owner_id)
                 await schedule_edit(
                     cq.message,
-                    text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                    text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
                     reply_markup=kb_main(owner_id, u) if u.item else kb_create_menu(owner_id),
                 )
             finally:
@@ -2738,15 +2968,33 @@ async def callbacks(cq: CallbackQuery):
 
             u.busy = True
             try:
-                ok, msg = equip_from_inventory(u, idx)
+                it = u.inventory[idx]
+                pclass = get_player_class(owner_id)
+                if not pclass:
+                    await safe_answer(cq, "Сначала выбери класс", show_alert=True)
+                    await schedule_edit(
+                        cq.message,
+                        text="Выбери класс:",
+                        reply_markup=kb_class_select(owner_id)
+                    )
+                    return
+
+                if not is_item_allowed_for_class(pclass, it.name):
+                    await safe_answer(cq, f"{it.name} недоступен для класса {pclass}", show_alert=True)
+                    return
+
+                ok, msg = equip_from_inventory(u, idx, owner_id)  # <-- ВАЖНО: передать owner_id
                 if not ok:
                     await safe_answer(cq, msg, show_alert=True)
                 else:
                     save_user_state(chat_id, owner_id)
                     await safe_answer(cq, msg)
+
+                # пересчитать страницу, если размер инвентаря изменился
                 total_after = len(u.inventory)
                 max_page = max(0, (total_after - 1) // INV_PAGE_SIZE) if total_after else 0
                 page = min(page, max_page)
+
                 await schedule_edit(
                     cq.message,
                     text=inventory_text(u, page),
@@ -2757,8 +3005,8 @@ async def callbacks(cq: CallbackQuery):
             return
 
     if action == "chest":
-        sub = mode  # open
-        if sub == "open":
+        chest_sub = (mode or "")  # "open"
+        if chest_sub == "open":
             have_chest = u.stacks.get(GOLDEN_CHEST, 0)
             have_key   = u.stacks.get(GOLDEN_KEY, 0)
             if have_chest <= 0:
@@ -2826,9 +3074,8 @@ async def callbacks(cq: CallbackQuery):
 
 
     if action == "gear":
-        sub = mode  # open | wear | unequip | noop
-
-        if sub == "open":
+        gear_sub = (mode or "")  # "open" | "wear" | "unequip" | "noop"
+        if gear_sub == "open":
             await schedule_edit(
                 cq.message,
                 text=f"Экипировка:\n{_equipment_summary(u)}",
@@ -2837,25 +3084,40 @@ async def callbacks(cq: CallbackQuery):
             await safe_answer(cq, "Экипировка")
             return
 
-        if sub == "wear":
+        if gear_sub == "wear":
             u.busy = True
             try:
-                ok, msg = equip_current_item(u)
+                if u.item:
+                    pclass = get_player_class(owner_id)
+                    if not pclass:
+                        await safe_answer(cq, "Сначала выбери класс", show_alert=True)
+                        await schedule_edit(cq.message, text="Выбери класс:", reply_markup=kb_class_select(owner_id))
+                        u.busy = False
+                        return
+                    if not is_item_allowed_for_class(pclass, u.item.name):
+                        await safe_answer(cq, f"{u.item.name} недоступен для класса {pclass}", show_alert=True)
+                        u.busy = False
+                        return
+
+                ok, msg = equip_current_item(u, owner_id)  # <-- передай owner_id
                 if not ok:
                     await safe_answer(cq, msg, show_alert=True)
                 else:
                     save_user_state(chat_id, owner_id)
                     await safe_answer(cq, msg)
+
+                pclass = get_player_class(owner_id)
                 await schedule_edit(
                     cq.message,
-                    text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                    text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
                     reply_markup=kb_main(owner_id, u) if u.item else kb_create_menu(owner_id),
                 )
             finally:
                 u.busy = False
             return
 
-        if sub == "unequip":
+
+        if gear_sub == "unequip":
             # формат: u:{owner}:gear:unequip:{slot}
             slot_name = parts[4] if len(parts) >= 5 else None
             u.busy = True
@@ -2878,7 +3140,7 @@ async def callbacks(cq: CallbackQuery):
             return
 
 
-        if sub == "noop":
+        if gear_sub == "noop":
             await safe_answer(cq, "—")
             return
 
@@ -2898,7 +3160,7 @@ async def callbacks(cq: CallbackQuery):
 
             await schedule_edit(
                 cq.message,
-                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
                 reply_markup=kb_main(owner_id, u),
             )
             await safe_answer(cq, f"Получен: {base_name} +{base_lvl}")
@@ -2940,11 +3202,7 @@ async def callbacks(cq: CallbackQuery):
 
                 if success:
                     if user_id in ADMIN_IDS and next_level >= 4:
-                        await safe_answer(
-                            cq,
-                            f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100",
-                            show_alert=True
-                        )
+                        await safe_answer(cq, f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100", show_alert=True)
                     else:
                         await safe_answer(cq, "Ап прошёл")
 
@@ -2953,17 +3211,10 @@ async def callbacks(cq: CallbackQuery):
                     save_user_state(chat_id, owner_id)
 
                     _ = maybe_update_best(chat_id, user_id, u.item.name, next_level)
-
                     log_upgrade_success(
-                        chat_id=chat_id,
-                        user_id=user_id,
-                        user_name=name,
-                        item_name=u.item.name,
-                        from_lvl=cur,
-                        to_lvl=next_level,
-                        mode=mode_key,
-                        roll=roll,
-                        chance=chance
+                        chat_id=chat_id, user_id=user_id, user_name=name,
+                        item_name=u.item.name, from_lvl=cur, to_lvl=next_level,
+                        mode=mode_key, roll=roll, chance=chance
                     )
 
                     msg = f"Усиление предмета +{cur} {u.item.name} до +{next_level} {u.item.name} прошло удачно!"
@@ -2973,21 +3224,16 @@ async def callbacks(cq: CallbackQuery):
                         except Exception:
                             pass
 
-                    # возможный дроп ключа/сундука
                     drops = _maybe_stack_drop(u, chat_id, owner_id, name)
                     if drops:
-                        pretty = ", ".join(
-                            ["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops]
-                        )
+                        pretty = ", ".join("🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops)
                         msg += f"\n\nТакже выпало: {pretty}"
-                        save_user_state(chat_id, owner_id)  # <= ОТСТУП РОВНО КАК У msg +=
-
+                        save_user_state(chat_id, owner_id)
                     await schedule_edit(
                         cq.message,
-                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
+                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)}",
                         reply_markup=kb_main(owner_id, u),
                     )
-
 
                 else:
                     if user_id in ADMIN_IDS:
@@ -2996,11 +3242,9 @@ async def callbacks(cq: CallbackQuery):
                         await safe_answer(cq, "Сломалось")
 
                     u.stats.broken += 1
-
                     cur_name = u.item.name
                     cur_level = u.item.level
 
-                    # только помечаем слом
                     u.item.alive = False
                     save_user_state(chat_id, owner_id)
 
@@ -3014,18 +3258,15 @@ async def callbacks(cq: CallbackQuery):
 
                     drops = _maybe_stack_drop(u, chat_id, owner_id, name)
                     if drops:
-                        pretty = ", ".join(
-                            ["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops]
-                        )
+                        pretty = ", ".join("🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops)
                         msg += f"\n\nТакже выпало: {pretty}"
-                        save_user_state(chat_id, owner_id)  # <= тот же уровень отступа
-
+                        save_user_state(chat_id, owner_id)
+                    pclass = get_player_class(owner_id)
                     await schedule_edit(
                         cq.message,
-                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
+                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)}",
                         reply_markup=kb_broken(owner_id),
                     )
-
             finally:
                 u.busy = False
         return
