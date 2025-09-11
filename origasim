@@ -3,6 +3,7 @@
 # -*- coding: utf-8 -*- 
 # R2 Online: симулятор заточки для групп
 
+from __future__ import annotations
 import os
 import asyncio
 import logging
@@ -539,24 +540,39 @@ ALL_SLOTS = [SLOT_WEAPON, SLOT_HELMET, SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK, SLOT
 
 # маппинг имени предмета к слоту
 def slot_for_item(item_name: str) -> Optional[str]:
+    # Оружие
     if item_name in {
         HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
         DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD,
-        GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS
+        GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS,
+        BROAD_SWORD,  # <-- добавлено
     }:
         return SLOT_WEAPON
+
+    # Шлемы
     if item_name in {HELMET, DARK_MASK}:
         return SLOT_HELMET
+
+    # Перчатки
     if item_name in {GLOVES, DARK_GLOVES}:
         return SLOT_GLOVES
+
+    # Сапоги
     if item_name in {BOOTS, DARK_BOOTS}:
         return SLOT_BOOTS
+
+    # Плащи
     if item_name in {WINGS}:
         return SLOT_CLOAK
-    if item_name in {ARMOR, DARK_ARMOR}:
+
+    # Доспехи
+    if item_name in {ARMOR, DARK_ARMOR, CHAIN_ARMOR}:  # <-- добавлено CHAIN_ARMOR
         return SLOT_ARMOR
+
+    # Снаряжение
     if item_name in {SHIELD}:
         return SLOT_GEAR
+
     return None
 
 
@@ -710,6 +726,19 @@ class UserState:
     equipment: Dict[str, Optional[ItemState]] = field(default_factory=lambda: {s: None for s in ALL_SLOTS})
     last_item_template: Optional[str] = None  # <-- НОВОЕ: помнить последний «тип» предмета
 
+def _maybe_stack_drop(u: "UserState", chat_id: int, user_id: int, user_name: str) -> List[str]:
+    drops: List[str] = []
+    try:
+        if random.random() * 100.0 < KEY_DROP_PCT:
+            u.stacks[GOLDEN_KEY] = u.stacks.get(GOLDEN_KEY, 0) + 1
+            drops.append(GOLDEN_KEY)
+        if random.random() * 100.0 < CHEST_DROP_PCT:
+            u.stacks[GOLDEN_CHEST] = u.stacks.get(GOLDEN_CHEST, 0) + 1
+            drops.append(GOLDEN_CHEST)
+    except Exception:
+        log.exception("maybe_stack_drop failed")
+    return drops
+
 
 def _weighted_choice(weights: Dict[str, int]) -> str:
     total = sum(weights.values())
@@ -786,7 +815,7 @@ def _user_from_dict(d: dict) -> UserState:
 STATES: Dict[Tuple[int, int], UserState] = {}
 
 def load_user_state(chat_id: int, user_id: int) -> UserState:
-    key = (user_id)
+    key = (chat_id, user_id)
     u = STATES.get(key)
     if u is not None:
         return u
@@ -794,11 +823,11 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        # 1) Пытаемся найти состояние ровно для этого (chat_id, user_id)
+        # 1) состояние для этого чата
         cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
         row = cur.fetchone()
 
-        # 2) Если не нашли — ищем ЛЮБОЕ последнее состояние пользователя
+        # 2) если нет — берём последнее по любому чату и зеркалим в текущий
         if not row:
             cur.execute("""
                 SELECT data FROM states
@@ -808,17 +837,16 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
             """, (user_id,))
             row_any = cur.fetchone()
             if row_any:
-                # Скопируем найденное состояние в текущий чат (для будущих обращений)
                 try:
                     data = row_any[0]
-                    cur.execute("REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
-                                (user_id, chat_id, data))
+                    cur.execute(
+                        "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
+                        (user_id, chat_id, data)
+                    )
                     con.commit()
                     row = (data,)
                 except Exception:
-                    # даже если копирование не удалось — просто используем найденное в оперативке
                     row = row_any
-
     finally:
         con.close()
 
@@ -827,7 +855,6 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
             data = json.loads(row[0])
             u = _user_from_dict(data)
         except Exception:
-            # Не парсится — НЕ создаём пустое состояние, а делаем «мягкий» дефолт и НЕ сохраняем обратно
             log.exception("Corrupted state for user_id=%s chat_id=%s; serving default in-memory only", user_id, chat_id)
             u = UserState()
     else:
@@ -836,21 +863,8 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
     STATES[key] = u
     return u
 
-def _maybe_stack_drop(u: UserState, chat_id: int, user_id: int, user_name: str) -> List[str]:
-    got = []
-    if random.random() * 100 < KEY_DROP_PCT:
-        u.stacks[GOLDEN_KEY] = u.stacks.get(GOLDEN_KEY, 0) + 1
-        got.append(GOLDEN_KEY)
-    if random.random() * 100 < CHEST_DROP_PCT:
-        u.stacks[GOLDEN_CHEST] = u.stacks.get(GOLDEN_CHEST, 0) + 1
-        got.append(GOLDEN_CHEST)
-    if got:
-        save_user_state(chat_id, user_id)
-    return got
-
-
 def save_user_state(chat_id: int, user_id: int):
-    key = (user_id)
+    key = (chat_id, user_id)
     u = STATES.get(key)
     if u is None:
         return
@@ -858,10 +872,14 @@ def save_user_state(chat_id: int, user_id: int):
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        cur.execute("REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)", (user_id, chat_id, data))
+        cur.execute(
+            "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
+            (user_id, chat_id, data)
+        )
         con.commit()
     finally:
         con.close()
+
 
 # ---------- лог апгрейдов (один раз) ----------
 def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
@@ -958,7 +976,7 @@ def fetch_recent_plus7plus(limit: int = 20) -> List[Tuple]:
     finally:
         con.close()
 
-def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 20, global_scope: bool = False) -> List[Tuple[str, int, int, int, int]]:
+def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 20, global_scope: bool = False) -> List[Tuple[str, int, int, int, int, int]]:
     """
     Возвращает топ игроков по проценту удачи.
     База для расчёта — stats.success и stats.broken из таблицы states (по каждому user_id, chat_id).
@@ -1235,6 +1253,42 @@ def _count_players_all() -> int:
     finally:
         con.close()
 
+# --- PATCH: helpers to remember last template/category and initial + ---
+def _safe_set_last_template(u, template_name: str):
+    if not template_name:
+        return
+    u.last_item_template = template_name
+    # если у тебя есть словарь с шаблонами, вытащи категорию безопасно
+    try:
+        tmpl = ITEMS.get(template_name) or TEMPLATES.get(template_name)  # подставь свой словарь
+        if tmpl and "category" in tmpl:
+            u.last_item_category = tmpl["category"]
+    except Exception:
+        pass
+
+def _initial_plus_for_template(template_name: str) -> int:
+    """
+    Возвращает стартовый уровень заточки для шаблона (оружие с +3, тёмные наборы с +4 и т.п.).
+    Подгони к своей логике, если уже есть аналог.
+    """
+    try:
+        tmpl = ITEMS.get(template_name) or TEMPLATES.get(template_name)
+        cat = tmpl.get("category", "").lower() if tmpl else ""
+        name = (tmpl.get("name") if tmpl else template_name).lower()
+
+        if cat == "оружие":
+            return 3
+        # «тёмные» части экипировки
+        if any(x in name for x in ("доспех тьмы", "маска тьмы", "перчатки тьмы", "сапоги тьмы")):
+            return 4
+        # общий дефолт: доспехи и прочее – +2
+        if cat in ("доспехи", "шлемы", "перчатки", "сапоги", "аксессуары", "щит"):
+            return 2
+    except Exception:
+        pass
+    return 0
+
+
 # ---------- анти-дубли для сообщений ----------
 MSG_CACHE: Dict[Tuple[int, int], Tuple[str, Tuple]] = {}
 
@@ -1396,8 +1450,8 @@ def kb_create_menu(owner_id: int) -> InlineKeyboardMarkup:
     for i, cat in enumerate(cats):
         rows.append([InlineKeyboardButton(text=cat, callback_data=f"u:{owner_id}:crcat:{i}")])
     rows.append([InlineKeyboardButton(text="📦 Инвентарь", callback_data=f"u:{owner_id}:inv:open:0")])
-    rows.append([InlineKeyboardButton(text="Статус", callback_data=f"u:{owner_id}:st")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
     cats = list(CATEGORIES.keys())
@@ -1458,19 +1512,31 @@ def code_for_item(name: str) -> str:
     if name == ELF_BOW:           return "bow"
     if name == HELL_KATARS:       return "katars"
     if name == ELF_SWORD:         return "esword"
-    if name == DAMASCUS_HALBERD:  return "dhal"
-    if name == JAMADHARS:         return "jam"
-    if name == IFRIT_SWORD:       return "ifrit"
     if name == ORB_SUMMONER:      return "orb"
-    # новые:
-    if name == BROAD_SWORD:       return "bsword"
+
+    # новые
+    if name == BROAD_SWORD:       return "bs"
     if name == CHAIN_ARMOR:       return "chain"
+    if name == DARK_ARMOR:        return "dark_arm"
+    if name == DARK_MASK:         return "dark_mask"
+    if name == DARK_GLOVES:       return "dark_gloves"
+    if name == DARK_BOOTS:        return "dark_boots"
+
+    if name == GNOME_GUN:         return "gnome_gun"
+    if name == ANGLAHEL:          return "anglahel"
+    if name == ARONDI:            return "arondi"
+    if name == BLOOD_JAMADHARS:   return "bjam"
+    if name == ORB_ZEPHYROS:      return "orb_zef"
+
     return "x"
 
 
 
+
+
 def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
-    rows = []
+    rows: List[List[InlineKeyboardButton]] = []
+
     if u.item and u.item.alive:
         if u.item.level < MAX_LEVEL:
             rows.append([
@@ -1481,30 +1547,23 @@ def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="💾 Сохранить в инвентарь", callback_data=f"u:{owner_id}:inv:stash"),
             InlineKeyboardButton(text="👕 Надеть",                 callback_data=f"u:{owner_id}:gear:wear"),
         ])
+        rows.append([
+            InlineKeyboardButton(text="🗑 Удалить предмет", callback_data=f"u:{owner_id}:item:dropask"),
+        ])
     else:
-        # Когда предмета в руках нет — предложим «взять такой же», если знаем шаблон
-        if u.last_item_template:
+        if getattr(u, "last_item_template", None):
             rows.append([
-                InlineKeyboardButton(text="✨ Получить такой же", callback_data=f"u:{owner_id}:getnewtmpl")
+                InlineKeyboardButton(text="✨ Получить такой же", callback_data=f"u:{owner_id}:getnewtmpl"),
             ])
 
-    if u.item:
-        rows.append([InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")])
-        rows.append([InlineKeyboardButton(
-            text=f"📦 Инвентарь ({len(u.inventory)}/{u.inv_capacity})",
-            callback_data=f"u:{owner_id}:inv:open:0"
-        )])
-        rows.append([InlineKeyboardButton(text="🧰 Экипировка", callback_data=f"u:{owner_id}:gear:open")])
-        rows.append([InlineKeyboardButton(text="Статус", callback_data=f"u:{owner_id}:st")])
-        return InlineKeyboardMarkup(inline_keyboard=rows)
-    else:
-        # нет предмета в руках — под меню создания добавим, при наличии, кнопку «взять такой же»
-        base = kb_create_menu(owner_id)
-        if u.last_item_template:
-            extra = [InlineKeyboardButton(text="✨ Получить такой же", callback_data=f"u:{owner_id}:getnewtmpl")]
-            base.inline_keyboard.insert(0, extra)
-        return base
+    rows.append([InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")])
+    rows.append([InlineKeyboardButton(
+        text=f"📦 Инвентарь ({len(u.inventory)}/{u.inv_capacity})",
+        callback_data=f"u:{owner_id}:inv:open:0"
+    )])
+    rows.append([InlineKeyboardButton(text="🧰 Экипировка", callback_data=f"u:{owner_id}:gear:open")])
 
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 
@@ -1574,13 +1633,12 @@ def kb_inventory_confirm_drop(owner_id: int, idx: int, page: int) -> InlineKeybo
     ])
 
 def kb_broken(owner_id: int) -> InlineKeyboardMarkup:
-    # Появляется после неудачной проточки
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✨ Получить новый", callback_data=f"u:{owner_id}:getnew")],
         [InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")],
         [InlineKeyboardButton(text="📦 Инвентарь", callback_data=f"u:{owner_id}:inv:open:0")],
-        [InlineKeyboardButton(text="Статус", callback_data=f"u:{owner_id}:st")],
     ])
+
 
 
 def kb_equipment(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
@@ -1593,13 +1651,22 @@ def kb_equipment(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
         SLOT_ARMOR:  "Доспех",
         SLOT_GEAR:   "Снаряжение",
     }
-    rows = []
+
+    rows: List[List[InlineKeyboardButton]] = []
+
+    # важна правильная индентация ↓↓↓
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
         label = f"{names[slot]}: {item_label(it)}" if it else f"{names[slot]}: —"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"u:{owner_id}:gear:noop")])
         if it:
-            rows.append([InlineKeyboardButton(text=f"Снять ({names[slot]})", callback_data=f"u:{owner_id}:gear:unequip:{slot}")])
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"Снять ({names[slot]})",
+                    callback_data=f"u:{owner_id}:gear:unequip:{slot}"
+                )
+            ])
+
     rows.append([InlineKeyboardButton(text="⬅ Вернуться к панели", callback_data=f"u:{owner_id}:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1678,14 +1745,19 @@ def _equipment_summary(u: UserState) -> str:
         SLOT_ARMOR:  "Доспех",
         SLOT_GEAR:   "Снаряжение",
     }
-    lines = []
+    lines: List[str] = []
+
+    # здесь тоже тело цикла должно быть внутри for ↓↓↓
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
         if it:
             lines.append(f"{names[slot]}: {item_label(it)}")
         else:
             lines.append(f"{names[slot]}: —")
+
     return "\n".join(lines)
+
+
 
 def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None) -> str:
     core = f"Игрок: {user_name}\n{fmt_state(u)}\n{fmt_stats(u)}"
@@ -1709,7 +1781,6 @@ async def start(m: Message):
             "Команды:\n"
             "/forge — открыть панель\n"
             "/create — выбор предмета\n"
-            "/status — твой статус\n"
             "/nick НИК — установить ник\n"
             "/help — помощь\n\n"
             "Кнопки: ⚪ обычная точка, 🟡 благая точка. Инвентарь на 25 слотов."
@@ -1725,7 +1796,6 @@ async def cmd_help(m: Message):
         "Команды:\n"
         "/forge — открыть твою панель с кнопками\n"
         "/create — выбрать предмет и создать\n"
-        "/status — показать твой статус\n"
         "/nick НИК — установить или сменить ник\n"
         "/help — эта подсказка\n\n"
         "Ачивки: отдельное сообщение при +7, +8, +9.\n"
@@ -1922,7 +1992,6 @@ async def cmd_admin(m: Message):
         full_for_admin = [
             BotCommand(command="forge", description="Открыть панель"),
             BotCommand(command="create", description="Выбрать и создать предмет"),
-            BotCommand(command="status", description="Показать мой статус"),
             BotCommand(command="nick", description="Установить ник"),
             BotCommand(command="help", description="Помощь"),
         ] + admin_cmds
@@ -2248,6 +2317,7 @@ async def cmd_ulog(m: Message):
 # ---------- callbacks ----------
 @router.callback_query(F.data.startswith("u:"))
 async def callbacks(cq: CallbackQuery):
+    item_name = None
     parts = cq.data.split(":")
     if len(parts) < 3 or parts[0] != "u":
         await safe_answer(cq, "Непонятная кнопка", show_alert=True)
@@ -2522,6 +2592,7 @@ async def callbacks(cq: CallbackQuery):
 
                 # переносим предмет в инвентарь
                 u.inventory.append(u.item)
+                u.last_item_template = prev_name
                 u.item = None
                 save_user_state(chat_id, owner_id)
 
@@ -2685,9 +2756,6 @@ async def callbacks(cq: CallbackQuery):
                 u.busy = False
             return
 
-        await safe_answer(cq, "Неизвестное действие инвентаря", show_alert=True)
-        return
-
     if action == "chest":
         sub = mode  # open
         if sub == "open":
@@ -2778,7 +2846,6 @@ async def callbacks(cq: CallbackQuery):
                 else:
                     save_user_state(chat_id, owner_id)
                     await safe_answer(cq, msg)
-                # После экипировки возвращаем на основную панель
                 await schedule_edit(
                     cq.message,
                     text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id)),
@@ -2788,9 +2855,33 @@ async def callbacks(cq: CallbackQuery):
                 u.busy = False
             return
 
+        if sub == "unequip":
+            # формат: u:{owner}:gear:unequip:{slot}
+            slot_name = parts[4] if len(parts) >= 5 else None
+            u.busy = True
+            try:
+                ok, msg = unequip_to_inventory(u, slot_name)
+                if not ok:
+                    await safe_answer(cq, msg, show_alert=True)
+                else:
+                    save_user_state(chat_id, owner_id)
+                    await safe_answer(cq, msg)
+
+                # Возвращаем список экипировки
+                await schedule_edit(
+                    cq.message,
+                    text=f"Экипировка:\n{_equipment_summary(u)}",
+                    reply_markup=kb_equipment(owner_id, u),
+                )
+            finally:
+                u.busy = False
+            return
+
+
         if sub == "noop":
             await safe_answer(cq, "—")
             return
+
 
     if action == "getnewtmpl":
         if not u.last_item_template:
@@ -2861,10 +2952,8 @@ async def callbacks(cq: CallbackQuery):
                     u.stats.success += 1
                     save_user_state(chat_id, owner_id)
 
-                    # обновим личный рекорд в этом чате (если побили)
                     _ = maybe_update_best(chat_id, user_id, u.item.name, next_level)
 
-                    # логируем удачу (+ отправка в админ-лог при наличии)
                     log_upgrade_success(
                         chat_id=chat_id,
                         user_id=user_id,
@@ -2891,12 +2980,14 @@ async def callbacks(cq: CallbackQuery):
                             ["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops]
                         )
                         msg += f"\n\nТакже выпало: {pretty}"
+                        save_user_state(chat_id, owner_id)  # <= ОТСТУП РОВНО КАК У msg +=
 
                     await schedule_edit(
                         cq.message,
                         text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
                         reply_markup=kb_main(owner_id, u),
                     )
+
 
                 else:
                     if user_id in ADMIN_IDS:
@@ -2923,13 +3014,16 @@ async def callbacks(cq: CallbackQuery):
 
                     drops = _maybe_stack_drop(u, chat_id, owner_id, name)
                     if drops:
-                        pretty = ", ".join(["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops])
+                        pretty = ", ".join(
+                            ["🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops]
+                        )
                         msg += f"\n\nТакже выпало: {pretty}"
+                        save_user_state(chat_id, owner_id)  # <= тот же уровень отступа
 
                     await schedule_edit(
                         cq.message,
                         text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id))}",
-                        reply_markup=kb_broken(owner_id),  # возвращаем меню выбора
+                        reply_markup=kb_broken(owner_id),
                     )
 
             finally:
@@ -2978,7 +3072,6 @@ async def main():
     common_cmds = [
         BotCommand(command="forge", description="Открыть панель"),
         BotCommand(command="create", description="Выбрать и создать предмет"),
-        BotCommand(command="status", description="Показать мой статус"),
         BotCommand(command="nick", description="Установить ник"),
         BotCommand(command="help", description="Помощь"),
     ]
