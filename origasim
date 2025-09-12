@@ -152,6 +152,7 @@ def init_db():
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_chat_nick ON players(chat_id, nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_seen ON players(chat_id, last_seen_ts DESC)")
 
+        # players_global
         cur.execute("""
         CREATE TABLE IF NOT EXISTS players_global (
             user_id      INTEGER PRIMARY KEY,
@@ -161,11 +162,25 @@ def init_db():
         )
         """)
 
-        # добавить class_name в players_global при необходимости
+        # куда слать игровые анонсы из каждого чата
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS announce_routes (
+            src_chat_id   INTEGER PRIMARY KEY,   -- откуда пришло событие
+            dst_chat_id   INTEGER NOT NULL,      -- куда отправлять анонс
+            dst_topic_id  INTEGER NOT NULL DEFAULT 0  -- id топика (если форум-топик)
+        )
+        """)
+
+        # добавить class_name/level/xp в players_global при необходимости
         cur.execute("PRAGMA table_info(players_global)")
         cols = [c[1] for c in cur.fetchall()]
         if "class_name" not in cols:
             cur.execute("ALTER TABLE players_global ADD COLUMN class_name TEXT")
+        if "level" not in cols:
+            cur.execute("ALTER TABLE players_global ADD COLUMN level INTEGER NOT NULL DEFAULT 1")
+        if "xp" not in cols:
+            cur.execute("ALTER TABLE players_global ADD COLUMN xp INTEGER NOT NULL DEFAULT 0")
+
 
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_global_nick ON players_global(nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_global_seen ON players_global(last_seen_ts DESC)")
@@ -248,6 +263,9 @@ if _admin_env:
     except ValueError:
         log.warning("ADMIN_IDS задан криво. Ожидаю числа через запятую.")
 
+# Глобальная ссылка на Bot (заполните позже при инициализации)
+BOT_SINGLETON: Optional[Bot] = None
+
 # ---------- админ-логирование ----------
 ADMIN_LOG_CHAT_ID = int(os.getenv("ADMIN_LOG_CHAT_ID", "0"))  # если >0 — присылать апы в этот чат
 LOG_DIR = os.getenv("LOG_DIR", "/opt/origasim-data/logs")
@@ -262,6 +280,67 @@ def _ensure_log_dir():
         Path(LOG_DIR).mkdir(parents=True, exist_ok=True)
     except Exception:
         pass
+
+def set_announce_route(src_chat_id: int, dst_chat_id: int, dst_topic_id: int = 0):
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            INSERT INTO announce_routes(src_chat_id, dst_chat_id, dst_topic_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(src_chat_id) DO UPDATE SET dst_chat_id=excluded.dst_chat_id, dst_topic_id=excluded.dst_topic_id
+        """, (int(src_chat_id), int(dst_chat_id), int(dst_topic_id)))
+        con.commit()
+    finally:
+        con.close()
+
+def get_announce_route(src_chat_id: int, *, fallback_topic_id: int | None = None) -> tuple[int, int]:
+    """
+    Возвращает (dst_chat_id, dst_topic_id).
+    Если маршрута нет — шлём в тот же чат и, ВАЖНО, в тот же топик (fallback_topic_id).
+    """
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT dst_chat_id, dst_topic_id FROM announce_routes WHERE src_chat_id=?", (int(src_chat_id),))
+        row = cur.fetchone()
+        if row:
+            return int(row[0]), int(row[1] or 0)
+        # нет маршрута — используем исходный чат и исходный топик (если есть)
+        return int(src_chat_id), int(fallback_topic_id or 0)
+    finally:
+        con.close()
+
+async def announce_to_game_chat(src_chat_id: int, text: str, *, src_topic_id: int | None = None):
+    """Единая точка отправки игровых уведомлений с поддержкой топиков."""
+    if not globals().get("BOT_SINGLETON"):
+        return
+    dst_chat_id, dst_topic_id = get_announce_route(src_chat_id, fallback_topic_id=src_topic_id)
+    try:
+        await BOT_SINGLETON.send_message(
+            chat_id=dst_chat_id,
+            text=text,
+            message_thread_id=(dst_topic_id or None),
+        )
+    except Exception:
+        # тихий фоллбэк — в исходный чат/топик
+        try:
+            await BOT_SINGLETON.send_message(
+                chat_id=src_chat_id,
+                text=text,
+                message_thread_id=(src_topic_id or None)
+            )
+        except Exception:
+            pass
+
+# рядом с announce_to_game_chat
+async def announce_level_up(user_name: str, new_lvl: int, src_chat_id: int, *, src_topic_id: int | None = None):
+    await announce_to_game_chat(
+        src_chat_id,
+        f"🎉 {user_name} достигнул {new_lvl} уровня",
+        src_topic_id=src_topic_id
+    )
+
 
 
 # ---------- параметры анти-флуда ----------
@@ -632,6 +711,262 @@ def get_player_class(user_id: int) -> Optional[str]:
     finally:
         con.close()
 
+# ---------- ПРОКАЧКА ПЕРСОНАЖА ----------
+def _xp_next(level: int) -> int:
+    level = max(1, int(level))
+    return 100 + 50*level + 25*level*level
+
+def get_player_progress(user_id: int) -> Tuple[int, int, int]:
+    """Возвращает (level, xp, xp_next)."""
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT level, xp FROM players_global WHERE user_id=?", (user_id,))
+        row = cur.fetchone()
+        if not row:
+            return (1, 0, _xp_next(1))
+        lvl = int(row[0] or 1)
+        xp = int(row[1] or 0)
+        return (lvl, xp, _xp_next(lvl))
+    finally:
+        con.close()
+
+def _set_player_progress(user_id: int, level: int, xp: int):
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        now = int(time.time())
+        cur.execute("""
+            INSERT INTO players_global(user_id, nickname, created_ts, last_seen_ts, level, xp)
+            VALUES (?, COALESCE((SELECT nickname FROM players_global WHERE user_id=?), ?), ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET level=excluded.level, xp=excluded.xp, last_seen_ts=excluded.last_seen_ts
+        """, (user_id, user_id, f"user{user_id}", now, now, int(level), int(xp)))
+        con.commit()
+    finally:
+        con.close()
+
+def _is_dark(name: str) -> bool:
+    return name in {DARK_ARMOR, DARK_MASK, DARK_GLOVES, DARK_BOOTS}
+
+def _is_legendary(name: str) -> bool:
+    return name in {DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD}
+
+def _is_weapon(name: str) -> bool:
+    return slot_for_item(name) == SLOT_WEAPON
+
+def _is_cloak(name: str) -> bool:
+    return name == WINGS
+
+def _is_armorish(name: str) -> bool:
+    return slot_for_item(name) in {SLOT_ARMOR, SLOT_HELMET, SLOT_GLOVES, SLOT_BOOTS, SLOT_GEAR}
+
+def _xp_base_for_item(name: str) -> int:
+    """
+    База XP за попытку апа предмета (без учёта успеха/режима).
+    Тёмные и легендарные НЕ дают больше XP, чем обычные (п.4).
+    """
+    # простая база по типу слота
+    if _is_weapon(name):
+        base = 20
+    elif _is_cloak(name):
+        base = 12
+    elif _is_armorish(name):
+        base = 15
+    else:
+        base = 12
+    return base
+
+    # Инверсная зависимость к шансу поднять с +8 → +9 в обычном режиме.
+    # Чем меньше шанс, тем выше множитель.
+    try:
+        chance9 = get_success_rate(name, 9, "normal")  # шанс апа именно на 9 (с +8 до +9)
+        chance9 = max(1, int(chance9))  # защита от деления на ноль
+        # Нормируем: при 20% -> ~1.5×, при 10% -> ~2.0× (clamp), при 50% -> ~0.8×
+        mult = max(0.8, min(2.0, 30.0 / float(chance9)))
+    except Exception:
+        mult = 1.0
+
+    return int(round(base * mult))
+
+def grant_xp_for_upgrade(user_id: int, item_name: str, cur_level: int, success: bool, mode_key: str) -> Tuple[int, int]:
+    """
+    Начисляет XP за попытку (cur_level -> cur_level+1). Возвращает (получено_xp, уровней_получено).
+    mode_key: 'normal' | 'blessed'
+    Внутри масштабируем XP обратнопропорционально шансу +9 (п.5).
+    """
+    base = _xp_base_for_item(item_name)
+
+    # режим: благой немного "дешевле" по XP, обычный — 1.0
+    blessed_mult = 0.9 if mode_key == "blessed" else 1.0
+
+    # коэффициент от шанса +9: чем шанс выше — тем меньше XP, и наоборот
+    chance9 = max(1, min(100, get_success_rate(item_name, 9, mode_key)))
+    # шкала: при 10% — ×1.40, при 50% — ×1.00, при 80% — ×0.70 (можешь подкрутить формулу)
+    chance_weight = 1.0 + (50 - chance9) / 100.0
+
+    # базовая формула попытки
+    per_attempt = int(round(base * (cur_level + 1) * (1.0 if success else 0.35) * blessed_mult * chance_weight))
+
+    # текущее состояние прогресса
+    lvl, xp, xp_next = get_player_progress(user_id)
+    xp += per_attempt
+
+    # «мильстоуны» за достижение 7/8/9 — только при успехе (оставим)
+    milestone_bonus = 0
+    if success:
+        if cur_level + 1 == 7: milestone_bonus = 200
+        elif cur_level + 1 == 8: milestone_bonus = 400
+        elif cur_level + 1 == 9: milestone_bonus = 800
+        xp += milestone_bonus
+
+    # апы уровня
+    gained_levels = 0
+    while xp >= xp_next and gained_levels < 100:
+        xp -= xp_next
+        lvl += 1
+        gained_levels += 1
+        xp_next = _xp_next(lvl)
+
+    _set_player_progress(user_id, lvl, xp)
+    # Возвращаем внутренние числа, но игроку НИГДЕ их не показываем (п.1)
+    return per_attempt + milestone_bonus, gained_levels
+
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    n10 = n % 10
+    n100 = n % 100
+    if 11 <= n100 <= 14: return many
+    if n10 == 1: return one
+    if 2 <= n10 <= 4: return few
+    return many
+
+async def apply_level_rewards(prev_lvl: int, new_lvl: int, u: UserState, chat_id: int, owner_id: int, cq: CallbackQuery) -> str:
+    """
+    Применяет награды за все уровни между prev_lvl+1 и new_lvl включительно.
+    Ничего не отправляет в чат — возвращает текст-«баннер» для панели.
+    Слоты инвентаря напрямую не добавляем (их считает compute_inv_capacity_for_level),
+    но упоминаем их в тексте.
+    """
+    notes: list[str] = []
+    add_keys = 0
+    add_chests = 0
+
+    for lv in range(prev_lvl + 1, new_lvl + 1):
+        if lv in (5, 15, 25):
+            notes.append("🎒 +1 место в инвентаре")
+        elif lv == 10:
+            add_keys += 2
+            add_chests += 2
+            notes.append("🔑 +2 Золотых ключа, 🎁 +2 Золотых сундука")
+        elif lv == 20:
+            add_keys += 3
+            add_chests += 2
+            notes.append("🔑 +3 Золотых ключа, 🎁 +2 Золотых сундука")
+        elif lv == 30:
+            add_keys += 5
+            add_chests += 5
+            notes.append("🔑 +5 Золотых ключей, 🎁 +5 Золотых сундуков")
+        elif lv >= 35 and (lv % 5 == 0):
+            notes.append("🎒 +1 место в инвентаре")
+
+    if add_keys:
+        u.stacks[GOLDEN_KEY] = u.stacks.get(GOLDEN_KEY, 0) + add_keys
+    if add_chests:
+        u.stacks[GOLDEN_CHEST] = u.stacks.get(GOLDEN_CHEST, 0) + add_chests
+
+    return "\n".join(notes)
+
+    # u.inv_capacity сойдёт с панелью после пересчёта с compute_inv_capacity_for_level
+    # формируем сводку для панели
+    parts = []
+    if add_slots:
+        parts.append(f"+{add_slots} " + _plural(add_slots, "место", "места", "мест"))
+    if add_keys:
+        parts.append(f"+{add_keys} " + _plural(add_keys, "ключ", "ключа", "ключей"))
+    if add_chests:
+        parts.append(f"+{add_chests} " + _plural(add_chests, "сундук", "сундука", "сундуков"))
+    if not parts:
+        return ""
+    return "Награды за уровень: " + ", ".join(parts)
+
+
+def grant_xp_for_chest_open(user_id: int, tier: str) -> Tuple[int, int]:
+    """
+    XP за открытие сундука. Меньше, чем за ап. Больше для более высокого тира (легендарный — больше всего).
+    Возвращает (получено_xp, уровней_получено). Числа игроку не показываем.
+    """
+    tier = (tier or "").lower()
+    # подстрой значения при желании
+    tier_base = {
+        "common": 8,
+        "uncommon": 12,
+        "rare": 18,
+        "epic": 28,
+        "legendary": 40,
+    }.get(tier, 10)
+
+    lvl, xp, xp_next = get_player_progress(user_id)
+    xp += tier_base
+
+    gained_levels = 0
+    while xp >= xp_next and gained_levels < 100:
+        xp -= xp_next
+        lvl += 1
+        gained_levels += 1
+        xp_next = _xp_next(lvl)
+
+    _set_player_progress(user_id, lvl, xp)
+    return tier_base, gained_levels
+
+
+def compute_inv_capacity_for_level(base_capacity: int, level: int) -> int:
+    """
+    Новые правила:
+      5  lvl → +1 слот
+      10 lvl → (ключи/сундуки) — слотов НЕТ
+      15 lvl → +1 слот
+      20 lvl → (ключи/сундуки) — слотов НЕТ
+      25 lvl → +1 слот
+      30 lvl → +1 слот
+      Далее каждые 5 уровней (35,40,...) ещё по +1 слоту
+    """
+    if level <= 0:
+        return base_capacity
+
+    bonus = 0
+    if level >= 5:  bonus += 1
+    if level >= 15: bonus += 1
+    if level >= 25: bonus += 1
+    if level >= 30:
+        bonus += 1 + ((level - 30) // 5)  # 30,35,40,...
+
+    return base_capacity + bonus
+
+def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None,
+               player_class: Optional[str] = None, owner_id: Optional[int] = None) -> str:
+    if player_class is None and owner_id is not None:
+        try:
+            player_class = get_player_class(owner_id)
+        except Exception:
+            player_class = None
+
+    lvl_line = ""
+    if owner_id is not None:
+        try:
+            lvl, xp, xp_next = get_player_progress(owner_id)
+            pct = (xp * 100.0) / max(1, xp_next)
+            lvl_line = f"\nУровень: {lvl} • Прогресс: {pct:.3f}% • Инвентарь: {u.inv_capacity}"
+        except Exception:
+            pass
+
+    cls_line = f"Класс: {player_class}" if player_class else "Класс: не выбран"
+    core = f"Игрок: {user_name}\n{cls_line}{lvl_line}\n{fmt_state(u)}\n{fmt_stats(u)}"
+    eq = _equipment_summary(u)
+    if best_text:
+        return f"{core}\n{best_text}\n\nЭкипировка:\n{eq}"
+    return f"{core}\n\nЭкипировка:\n{eq}"
+
+
 def set_player_class(user_id: int, class_name: str) -> Optional[str]:
     if not is_valid_class(class_name):
         return "Неизвестный класс"
@@ -871,6 +1206,8 @@ def _maybe_stack_drop(u: "UserState", chat_id: int, user_id: int, user_name: str
 
 
 def _weighted_choice(weights: Dict[str, int]) -> str:
+    if not weights:
+        raise ValueError("weights is empty")
     total = sum(weights.values())
     r = random.uniform(0, total)
     cum = 0.0
@@ -878,7 +1215,7 @@ def _weighted_choice(weights: Dict[str, int]) -> str:
         cum += w
         if r <= cum:
             return k
-    return list(weights.keys())[-1]
+    return next(reversed(weights))  # страховка
 
 def _award_text(kind: str, name: str, val: int) -> str:
     if kind == "equip":
@@ -989,6 +1326,15 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
             u = UserState()
     else:
         u = UserState()
+
+    # подтянем размер инвентаря от уровня (без лишних записей в БД)
+    try:
+        lvl, _, _ = get_player_progress(user_id)
+        desired = compute_inv_capacity_for_level(25, lvl)
+        if u.inv_capacity != desired:
+            u.inv_capacity = desired
+    except Exception:
+        pass
 
     STATES[key] = u
     return u
@@ -1442,7 +1788,6 @@ class _EditTask:
 EDIT_QUEUES: Dict[int, asyncio.Queue] = {}
 EDIT_LAST_FOR_MSG: Dict[Tuple[int, int], _EditTask] = {}
 EDIT_WORKERS: Dict[int, asyncio.Task] = {}
-BOT_SINGLETON: Optional[Bot] = None
 
 async def _edit_worker(chat_id: int):
     queue = EDIT_QUEUES[chat_id]
@@ -1464,6 +1809,12 @@ async def _edit_worker(chat_id: int):
             await asyncio.sleep(wait)
 
         try:
+            # ⬇⬇⬇ ГАРД — здесь, ВНУТРИ try ⬇⬇⬇
+            if BOT_SINGLETON is None:
+                await asyncio.sleep(0.2)
+                await EDIT_QUEUES[chat_id].put(task)
+                continue
+
             cached = MSG_CACHE.get((chat_id, task.message_id))
             text_same = cached and cached[0] == task.text
             if text_same:
@@ -1928,13 +2279,23 @@ def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None,
             player_class = get_player_class(owner_id)
         except Exception:
             player_class = None
+
+    # Прогресс в процентах с точностью 0.000%
+    lvl_line = ""
+    if owner_id is not None:
+        try:
+            lvl, xp, xp_next = get_player_progress(owner_id)
+            pct = (xp * 100.0) / max(1, xp_next)
+            lvl_line = f"\nУровень: {lvl} • Прогресс: {pct:.3f}% • Инвентарь: {u.inv_capacity}"
+        except Exception:
+            pass
+
     cls_line = f"Класс: {player_class}" if player_class else "Класс: не выбран"
-    core = f"Игрок: {user_name}\n{cls_line}\n{fmt_state(u)}\n{fmt_stats(u)}"
+    core = f"Игрок: {user_name}\n{cls_line}{lvl_line}\n{fmt_state(u)}\n{fmt_stats(u)}"
     eq = _equipment_summary(u)
     if best_text:
         return f"{core}\n{best_text}\n\nЭкипировка:\n{eq}"
     return f"{core}\n\nЭкипировка:\n{eq}"
-
 
 # ---------- router ----------
 router = Router()
@@ -1957,6 +2318,35 @@ async def start(m: Message):
         )
         return
     await cmd_forge(m)
+
+@router.message(Command("setannounce_here"))
+async def cmd_setannounce_here(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    # Работает и в обычных группах, и в форумах.
+    dst_chat = m.chat.id
+    dst_topic = m.message_thread_id or 0
+    set_announce_route(m.chat.id, dst_chat, dst_topic)
+    where = f"{dst_chat}" + (f", topic {dst_topic}" if dst_topic else "")
+    await m.reply(f"Маршрут установлен: из {m.chat.id} → {where}")
+
+
+@router.message(Command("resetlvl"))
+async def cmd_resetlvl(m: Message):
+    # Сброс уровня и XP ТОЛЬКО себе
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+
+    # Ставим 1 уровень и 0 XP
+    _set_player_progress(m.from_user.id, 1, 0)
+
+    # Пересчитываем вместимость инвентаря в этом чате
+    u = load_user_state(m.chat.id, m.from_user.id)
+    u.inv_capacity = compute_inv_capacity_for_level(25, 1)
+    save_user_state(m.chat.id, m.from_user.id)
+
+    await m.reply("Уровень и опыт сброшены: ур. 1, прогресс 0.000%.\nОткрой /forge, чтобы обновить панель.")
+
 
 @router.message(Command("help"))
 async def cmd_help(m: Message):
@@ -1993,6 +2383,86 @@ async def on_error(event: ErrorEvent):
     except Exception:
         # на всякий случай ещё один сейф-нет
         pass
+
+@router.message(Command("setlvl"))
+async def cmd_setlvl(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+
+    parts = (m.text or "").split()
+    if len(parts) < 3:
+        await m.reply("Использование: /setlvl <user_id> <level> [xp]\nНапр.: /setlvl 123456789 7 0")
+        return
+
+    try:
+        target_uid = int(parts[1])
+        level = max(1, int(parts[2]))
+        xp = int(parts[3]) if len(parts) >= 4 else 0
+        if xp < 0:
+            xp = 0
+    except Exception:
+        await m.reply("Неверные параметры.")
+        return
+
+    # Обеспечим запись игрока
+    ensure_player(m.chat.id, target_uid, f"user{target_uid}")
+
+    # Применяем значения
+    _set_player_progress(target_uid, level, xp)
+
+    # Пересчитать вместимость инвентаря для текущего чата
+    u = load_user_state(m.chat.id, target_uid)
+    u.inv_capacity = compute_inv_capacity_for_level(25, level)
+    save_user_state(m.chat.id, target_uid)
+
+    await m.reply(f"Установлено: user_id={target_uid}, уровень={level}, xp={xp}.")
+
+
+@router.message(Command("profile"))
+async def cmd_profile(m: Message):
+    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
+    name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
+
+    lvl, xp, xp_next = get_player_progress(m.from_user.id)
+    pct = (xp * 100.0) / max(1, xp_next)
+
+    base = 25
+    inv_cap = compute_inv_capacity_for_level(base, lvl)
+    gifts = lvl // 10  # если нужно отображать
+
+    await m.reply(
+        f"👤 Профиль {name}\n"
+        f"Класс: {get_player_class(m.from_user.id) or '—'}\n"
+        f"Уровень: {lvl}\n"
+        f"Прогресс: {pct:.3f}%\n"
+        f"Инвентарь: {inv_cap} слотов\n"
+        f"Подарки за десятки уровней: {gifts}"
+    )
+
+@router.message(Command("toplvl"))
+async def cmd_toplvl(m: Message):
+    # Глобальный топ по уровню
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            SELECT nickname, user_id, level, xp
+            FROM players_global
+            ORDER BY level DESC, xp DESC
+            LIMIT 20
+        """)
+        rows = cur.fetchall()
+    finally:
+        con.close()
+    if not rows:
+        await m.reply("Пока пусто.")
+        return
+    lines = ["🏆 Топ по уровню:"]
+    for i, (nick, uid, lvl, xp) in enumerate(rows, start=1):
+        lines.append(f"{i}. {nick} — ур. {lvl}, XP {xp}")
+    await m.reply("\n".join(lines))
+
 
 @router.message(Command("nick"))
 async def cmd_nick(m: Message):
@@ -2053,35 +2523,37 @@ async def cmd_create(m: Message):
     ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
     log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/create", m.text or "")
 
-    pclass = get_player_class(m.from_user.id)
+    owner_id = m.from_user.id
+    pclass = get_player_class(owner_id)
+    u = load_user_state(m.chat.id, owner_id)
 
-    u = load_user_state(m.chat.id, m.from_user.id)
     if u.item and u.item.alive:
-        name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
-        best = fmt_best(m.chat.id, m.from_user.id)
+        name = display_name(m.chat.id, owner_id, m.from_user.full_name)
+        best = fmt_best(m.chat.id, owner_id)
         await m.reply(
             "Сначала сохраните текущий предмет в инвентарь или удалите его.\n\n"
             + panel_text(name, u, best_text=best, owner_id=owner_id),
-            reply_markup=kb_main(m.from_user.id, u),
+            reply_markup=kb_main(owner_id, u),
         )
         return
 
-    await m.reply("Выбери раздел:", reply_markup=kb_create_menu(m.from_user.id))
+    await m.reply("Выбери раздел:", reply_markup=kb_create_menu(owner_id))
 
 @router.message(Command("status"))
 async def cmd_status(m: Message):
     ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
     log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/status", m.text or "")
-    u = load_user_state(m.chat.id, m.from_user.id)
-    markup = kb_main(m.from_user.id, u) if u.item else kb_create_menu(m.from_user.id)
-    name = display_name(m.chat.id, m.from_user.id, m.from_user.full_name)
-    best = fmt_best(m.chat.id, m.from_user.id)
-    pclass = get_player_class(m.from_user.id)
+    owner_id = m.from_user.id
+    u = load_user_state(m.chat.id, owner_id)
+    markup = kb_main(owner_id, u) if u.item else kb_create_menu(owner_id)
+    name = display_name(m.chat.id, owner_id, m.from_user.full_name)
+    best = fmt_best(m.chat.id, owner_id)
     await m.reply(panel_text(name, u, best_text=best, owner_id=owner_id), reply_markup=markup)
 
 
 def _fmt_ts(ts: int) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
 
 @router.message(Command("lucktop"))
 async def cmd_lucktop(m: Message):
@@ -2233,6 +2705,27 @@ async def cmd_ahall(m: Message):
     for ts, user_name, user_id, item_name, fr, to in rows:
         lines.append(f"{_fmt_ts(ts)} — {user_name} (id:{user_id}) → {item_name} +{fr}→+{to}")
     await m.reply("\n".join(lines))
+
+@router.message(Command("setannounce"))
+async def cmd_setannounce(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.reply("Команда недоступна.")
+        return
+    # Формат: /setannounce <dst_chat_id> [dst_topic_id]
+    parts = (m.text or "").split()
+    if len(parts) < 2:
+        await m.reply("Использование: /setannounce <dst_chat_id> [dst_topic_id]")
+        return
+    try:
+        dst_chat = int(parts[1])
+        dst_topic = int(parts[2]) if len(parts) >= 3 else 0
+    except Exception:
+        await m.reply("Аргументы должны быть числами.")
+        return
+
+    set_announce_route(m.chat.id, dst_chat, dst_topic)
+    await m.reply(f"Маршрут установлен: из {m.chat.id} → {dst_chat}" + (f" (topic {dst_topic})" if dst_topic else ""))
+
 
 
 @router.message(Command("atop9"))
@@ -2955,7 +3448,6 @@ async def callbacks(cq: CallbackQuery):
             return
 
         if inv_action == "equip":
-            # формат: u:{owner}:inv:equip:{idx}:{page}
             if len(parts) < 6:
                 await safe_answer(cq, "Неверные параметры", show_alert=True)
                 return
@@ -2964,6 +3456,9 @@ async def callbacks(cq: CallbackQuery):
                 page = max(0, int(parts[5]))
             except Exception:
                 await safe_answer(cq, "Неверные параметры", show_alert=True)
+                return
+            if idx < 0 or idx >= len(u.inventory):
+                await safe_answer(cq, "Нет такого слота", show_alert=True)
                 return
 
             u.busy = True
@@ -2983,14 +3478,14 @@ async def callbacks(cq: CallbackQuery):
                     await safe_answer(cq, f"{it.name} недоступен для класса {pclass}", show_alert=True)
                     return
 
-                ok, msg = equip_from_inventory(u, idx, owner_id)  # <-- ВАЖНО: передать owner_id
+                ok, msg = equip_from_inventory(u, idx, owner_id)
                 if not ok:
                     await safe_answer(cq, msg, show_alert=True)
                 else:
                     save_user_state(chat_id, owner_id)
                     await safe_answer(cq, msg)
 
-                # пересчитать страницу, если размер инвентаря изменился
+                # пересчёт страницы
                 total_after = len(u.inventory)
                 max_page = max(0, (total_after - 1) // INV_PAGE_SIZE) if total_after else 0
                 page = min(page, max_page)
@@ -3008,7 +3503,7 @@ async def callbacks(cq: CallbackQuery):
         chest_sub = (mode or "")  # "open"
         if chest_sub == "open":
             have_chest = u.stacks.get(GOLDEN_CHEST, 0)
-            have_key   = u.stacks.get(GOLDEN_KEY, 0)
+            have_key = u.stacks.get(GOLDEN_KEY, 0)
             if have_chest <= 0:
                 await safe_answer(cq, "Нет Золотых сундуков", show_alert=True)
                 return
@@ -3016,7 +3511,7 @@ async def callbacks(cq: CallbackQuery):
                 await safe_answer(cq, f"Нужен {GOLDEN_KEY}", show_alert=True)
                 return
 
-            # Предупреждаем и не тратим ресурсы, если нет места
+            # Проверка места заранее
             if len(u.inventory) >= u.inv_capacity:
                 await safe_answer(
                     cq,
@@ -3034,14 +3529,14 @@ async def callbacks(cq: CallbackQuery):
                 tier = _weighted_choice(CHEST_TIER_WEIGHTS)
                 kind, name_reward, val = random.choice(CHEST_REWARDS[tier])
 
-                # Доп. защита (если внезапно места уже нет)
+                # Доп. защита
                 if kind == "equip" and len(u.inventory) >= u.inv_capacity:
                     await safe_answer(cq, "Инвентарь полон. Сундук и ключ не потрачены.", show_alert=True)
                     return
 
-                # Теперь тратим сундук и ключ
+                # Списываем ресурсы
                 u.stacks[GOLDEN_CHEST] = have_chest - 1
-                u.stacks[GOLDEN_KEY]   = have_key   - 1
+                u.stacks[GOLDEN_KEY] = have_key - 1
 
                 # Выдаём награду
                 if kind == "equip":
@@ -3054,24 +3549,47 @@ async def callbacks(cq: CallbackQuery):
                 save_user_state(chat_id, owner_id)
                 log_chest_reward(chat_id=chat_id, user_id=user_id, user_name=name, reward_text=reward_text)
 
-                try:
-                    await cq.message.answer(f"🎁 {name} открыл {GOLDEN_CHEST} и получил: {reward_text}")
-                except Exception:
-                    pass
+                # ===== XP за открытие сундука (скрыто от игрока) =====
+                prev_lvl, _, _ = get_player_progress(owner_id)
+                _ = grant_xp_for_chest_open(owner_id, tier)  # начисление XP (без сообщений в чат)
+                new_lvl, _, _ = get_player_progress(owner_id)
 
-                # Показать инвентарь
+                # Пересчёт ёмкости и награды за уровни
+                u.inv_capacity = compute_inv_capacity_for_level(25, new_lvl)
+                rewards_note = await apply_level_rewards(prev_lvl, new_lvl, u, chat_id, owner_id, cq)
+                save_user_state(chat_id, owner_id)
+
+                # В чат — только факт достижения уровня
+                level_banner = ""
+                if new_lvl > prev_lvl:
+                    try:
+                        await announce_to_game_chat(
+                            cq.message.chat.id,
+                            f"{name} достигнул {new_lvl} уровня",
+                        )
+                    except Exception:
+                        pass
+                    level_banner = f"🎉 Достигнут уровень {new_lvl}!"
+                    if rewards_note:
+                        level_banner += f"\n{rewards_note}"                     
+
+                # Показать инвентарь; баннер кладём в текст панели/инвентаря
+                inv_text = inventory_text(u, 0)
+                if level_banner:
+                    inv_text = level_banner + "\n\n" + inv_text
+
                 await schedule_edit(
                     cq.message,
-                    text=inventory_text(u, 0),
+                    text=inv_text,
                     reply_markup=kb_inventory(owner_id, u, 0),
                 )
             finally:
                 u.busy = False
             return
 
+        # другие действия с сундуками (если появятся)
         await safe_answer(cq, "Неизвестное действие сундука", show_alert=True)
         return
-
 
     if action == "gear":
         gear_sub = (mode or "")  # "open" | "wear" | "unequip" | "noop"
@@ -3200,6 +3718,9 @@ async def callbacks(cq: CallbackQuery):
                 roll = random.randint(1, 100)
                 success = (roll <= chance)
 
+                # прогресс ДО начисления опыта — нужен для наград за уровни
+                prev_lvl, _, _ = get_player_progress(owner_id)
+
                 if success:
                     if user_id in ADMIN_IDS and next_level >= 4:
                         await safe_answer(cq, f"Админ: {mode_name}, шанс {chance}%, бросок {roll}/100", show_alert=True)
@@ -3220,7 +3741,10 @@ async def callbacks(cq: CallbackQuery):
                     msg = f"Усиление предмета +{cur} {u.item.name} до +{next_level} {u.item.name} прошло удачно!"
                     if next_level in (7, 8, 9):
                         try:
-                            await cq.message.answer(f"{name} успешно усилил {u.item.name} на +{next_level}")
+                            await announce_to_game_chat(
+                                cq.message.chat.id,
+                                f"{name} успешно усилил {u.item.name} на +{next_level}",
+                            )
                         except Exception:
                             pass
 
@@ -3229,11 +3753,8 @@ async def callbacks(cq: CallbackQuery):
                         pretty = ", ".join("🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops)
                         msg += f"\n\nТакже выпало: {pretty}"
                         save_user_state(chat_id, owner_id)
-                    await schedule_edit(
-                        cq.message,
-                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)}",
-                        reply_markup=kb_main(owner_id, u),
-                    )
+
+                    success_branch = True
 
                 else:
                     if user_id in ADMIN_IDS:
@@ -3250,7 +3771,11 @@ async def callbacks(cq: CallbackQuery):
 
                     if cur_level >= 7:
                         try:
-                            await cq.message.answer(f"{name} сломал +{cur_level} {cur_name}")
+                            await announce_to_game_chat(
+                                cq.message.chat.id,
+                                f"{name} сломал {cur_name} на +{cur_level}",
+                            )
+
                         except Exception:
                             pass
 
@@ -3261,10 +3786,43 @@ async def callbacks(cq: CallbackQuery):
                         pretty = ", ".join("🔑 Золотой ключ" if d == GOLDEN_KEY else "🎁 Золотой сундук" for d in drops)
                         msg += f"\n\nТакже выпало: {pretty}"
                         save_user_state(chat_id, owner_id)
-                    pclass = get_player_class(owner_id)
+
+                    success_branch = False
+
+                # XP за попытку апа (числа игроку НЕ показываем)
+                _, gained_lvls = grant_xp_for_upgrade(owner_id, u.item.name, cur, success, mode_key)
+
+                # Левел/награды/ёмкость (НИКАКИХ дополнительных try здесь не нужно)
+                new_lvl, _, _ = get_player_progress(owner_id)
+                u.inv_capacity = compute_inv_capacity_for_level(25, new_lvl)
+                rewards_note = await apply_level_rewards(prev_lvl, new_lvl, u, chat_id, owner_id, cq)
+                save_user_state(chat_id, owner_id)
+
+                # В чат — только факт достижения уровня
+                banner = ""
+                if new_lvl > prev_lvl:
+                    await announce_to_game_chat(
+                        cq.message.chat.id,
+                        f"{name} достигнул {new_lvl} уровня",
+                    )
+                    banner = f"🎉 Достигнут уровень {new_lvl}!"
+                    if rewards_note:
+                        banner += f"\n{rewards_note}"
+
+                # Итоговая панель (+ баннер в начале)
+                panel = panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)
+                final_text = ((banner + "\n\n") if banner else "") + f"{msg}\n\n{panel}"
+
+                if success_branch:
                     await schedule_edit(
                         cq.message,
-                        text=f"{msg}\n\n{panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)}",
+                        text=final_text,
+                        reply_markup=kb_main(owner_id, u),
+                    )
+                else:
+                    await schedule_edit(
+                        cq.message,
+                        text=final_text,
                         reply_markup=kb_broken(owner_id),
                     )
             finally:
