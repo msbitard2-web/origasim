@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 from datetime import datetime
 import json as _json
+import re
 
 # --- .env загрузка ---
 from dotenv import load_dotenv  # <-- ВНЕ функции, чтобы было доступно ниже
@@ -56,6 +57,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from aiogram.types.error_event import ErrorEvent
 from aiogram.types import BotCommandScopeChatMember, BotCommandScopeChat
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 # ---------- логи ----------
 import logging
@@ -64,6 +66,12 @@ log = logging.getLogger("r2-sharpen-bot")
 
 # ---------- персистентное хранилище ----------
 DB_PATH = "/opt/origasim-data/state.sqlite3"   # фиксируем путь на постоянку
+
+USE_GLOBAL_STATE = True
+
+def _state_chat(chat_id: int) -> int:
+    return 0 if USE_GLOBAL_STATE else chat_id
+
 
 # Для наглядности: что в окружении
 import os
@@ -83,176 +91,209 @@ def init_db():
     try:
         cur = con.cursor()
 
-        # --- states: миграция к составному PK (user_id, chat_id) ---
+        # --- states: PK (user_id, chat_id), chat_id=0 при USE_GLOBAL_STATE ---
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='states'")
-        has_states = cur.fetchone() is not None
-        if has_states:
+        if cur.fetchone():
             cur.execute("PRAGMA table_info(states)")
-            cols = cur.fetchall()  # [(cid,name,type,notnull,dflt,pk), ...]
+            cols = cur.fetchall()
             pk_cols = [c[1] for c in cols if int(c[5] or 0) > 0]
-            # правильный вариант — два PK-столбца в порядке: user_id, chat_id
             if pk_cols != ["user_id", "chat_id"]:
-                # пересоздаём корректно
                 cur.execute("""
-                    CREATE TABLE IF NOT EXISTS states_new (
-                        user_id   INTEGER NOT NULL,
-                        chat_id   INTEGER NOT NULL,
-                        data      TEXT    NOT NULL,
+                    CREATE TABLE IF NOT EXISTS states_new(
+                        user_id INTEGER NOT NULL,
+                        chat_id INTEGER NOT NULL,
+                        data    TEXT    NOT NULL,
                         PRIMARY KEY (user_id, chat_id)
                     )
                 """)
-                # переносим данные (что есть)
                 try:
                     cur.execute("""
-                        INSERT OR REPLACE INTO states_new (user_id, chat_id, data)
+                        INSERT OR REPLACE INTO states_new(user_id, chat_id, data)
                         SELECT user_id, chat_id, data FROM states
                     """)
                 except Exception:
-                    # если старой колонке chat_id вдруг нет — создаём одну запись на чат=0
                     cur.execute("""
-                        INSERT OR REPLACE INTO states_new (user_id, chat_id, data)
+                        INSERT OR REPLACE INTO states_new(user_id, chat_id, data)
                         SELECT user_id, 0 AS chat_id, data FROM states
                     """)
                 cur.execute("DROP TABLE states")
                 cur.execute("ALTER TABLE states_new RENAME TO states")
         else:
-            # первая инициализация
             cur.execute("""
-                CREATE TABLE IF NOT EXISTS states (
-                    user_id   INTEGER NOT NULL,
-                    chat_id   INTEGER NOT NULL,
-                    data      TEXT    NOT NULL,
+                CREATE TABLE IF NOT EXISTS states(
+                    user_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    data    TEXT    NOT NULL,
                     PRIMARY KEY (user_id, chat_id)
                 )
             """)
-
-        # индексы для states (на случай больших таблиц)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_states_user_chat ON states(user_id, chat_id)")
 
-        # --- остальные таблицы как были ---
+        # --- upgrades ---
         cur.execute("""
-        CREATE TABLE IF NOT EXISTS upgrades (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts         INTEGER NOT NULL,
-            user_id    INTEGER NOT NULL,
-            chat_id    INTEGER NOT NULL,
-            user_name  TEXT    NOT NULL,
-            item_name  TEXT    NOT NULL,
-            from_lvl   INTEGER NOT NULL,
-            to_lvl     INTEGER NOT NULL,
-            mode       TEXT    NOT NULL,
-            roll       INTEGER NOT NULL,
-            chance     INTEGER NOT NULL
-        )
+            CREATE TABLE IF NOT EXISTS upgrades(
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts        INTEGER NOT NULL,
+                user_id   INTEGER NOT NULL,
+                chat_id   INTEGER NOT NULL,
+                user_name TEXT    NOT NULL,
+                item_name TEXT    NOT NULL,
+                from_lvl  INTEGER NOT NULL,
+                to_lvl    INTEGER NOT NULL,
+                mode      TEXT    NOT NULL,
+                roll      INTEGER NOT NULL,
+                chance    INTEGER NOT NULL
+            )
         """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_to9 ON upgrades(item_name, to_lvl)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_to9  ON upgrades(item_name, to_lvl)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_user ON upgrades(user_id)")
 
-        # сундуки
+        # --- best_achievements: всегда глобально для пользователя (chat_id=0), но схема с chat_id для совместимости вызовов ---
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='best_achievements'")
+        if cur.fetchone():
+            cur.execute("PRAGMA table_info(best_achievements)")
+            info = cur.fetchall()
+            cols = [c[1] for c in info]
+            need_recreate = False
+            if "chat_id" not in cols:
+                need_recreate = True
+            else:
+                # проверим PK
+                pk_cols = [c[1] for c in info if int(c[5] or 0) > 0]
+                if pk_cols != ["user_id", "chat_id"]:
+                    need_recreate = True
+            if need_recreate:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS best_achievements_new(
+                        user_id  INTEGER NOT NULL,
+                        chat_id  INTEGER NOT NULL,
+                        item_name TEXT   NOT NULL,
+                        level     INTEGER NOT NULL,
+                        ts        INTEGER NOT NULL,
+                        PRIMARY KEY (user_id, chat_id)
+                    )
+                """)
+                # перенос: если нет chat_id — проставим 0; если был — возьмём лучший (макс level, при равенстве — свежий)
+                if "chat_id" in cols:
+                    cur.execute("""
+                        INSERT OR REPLACE INTO best_achievements_new(user_id, chat_id, item_name, level, ts)
+                        SELECT ba.user_id, 0 AS chat_id, ba.item_name, ba.level, ba.ts
+                        FROM best_achievements ba
+                        JOIN (
+                            SELECT user_id, MAX(level) AS max_level FROM best_achievements GROUP BY user_id
+                        ) m ON m.user_id = ba.user_id AND ba.level = m.max_level
+                        WHERE ba.ts = (
+                            SELECT MAX(ts) FROM best_achievements b2
+                            WHERE b2.user_id = ba.user_id AND b2.level = ba.level
+                        )
+                    """)
+                else:
+                    cur.execute("""
+                        INSERT OR REPLACE INTO best_achievements_new(user_id, chat_id, item_name, level, ts)
+                        SELECT user_id, 0 AS chat_id, item_name, level, COALESCE(ts, strftime('%s','now'))
+                        FROM best_achievements
+                    """)
+                cur.execute("DROP TABLE best_achievements")
+                cur.execute("ALTER TABLE best_achievements_new RENAME TO best_achievements")
+        else:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS best_achievements(
+                    user_id  INTEGER NOT NULL,
+                    chat_id  INTEGER NOT NULL,
+                    item_name TEXT   NOT NULL,
+                    level     INTEGER NOT NULL,
+                    ts        INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, chat_id)
+                )
+            """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_best_level ON best_achievements(chat_id, level DESC)")
+
+        # --- chest_rewards ---
         cur.execute("""
-        CREATE TABLE IF NOT EXISTS chest_rewards (
-            id        INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts        INTEGER NOT NULL,
-            user_id   INTEGER NOT NULL,
-            chat_id   INTEGER NOT NULL,
-            user_name TEXT    NOT NULL,
-            reward    TEXT    NOT NULL
-        )
+            CREATE TABLE IF NOT EXISTS chest_rewards(
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts        INTEGER NOT NULL,
+                user_id   INTEGER NOT NULL,
+                chat_id   INTEGER NOT NULL,
+                user_name TEXT    NOT NULL,
+                reward    TEXT    NOT NULL
+            )
         """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_ts ON chest_rewards(ts)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_ts   ON chest_rewards(ts)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_user ON chest_rewards(user_id)")
 
-        # никнеймы (legacy) + глобальные игроки/членство
+        # --- players / players_global / memberships ---
         cur.execute("""
-        CREATE TABLE IF NOT EXISTS players (
-            chat_id       INTEGER NOT NULL,
-            user_id       INTEGER NOT NULL,
-            nickname      TEXT    NOT NULL COLLATE NOCASE,
-            created_ts    INTEGER NOT NULL,
-            last_seen_ts  INTEGER NOT NULL,
-            PRIMARY KEY (chat_id, user_id)
-        )
+            CREATE TABLE IF NOT EXISTS players(
+                chat_id      INTEGER NOT NULL,
+                user_id      INTEGER NOT NULL,
+                nickname     TEXT    NOT NULL COLLATE NOCASE,
+                created_ts   INTEGER NOT NULL,
+                last_seen_ts INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            )
         """)
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_chat_nick ON players(chat_id, nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_seen ON players(chat_id, last_seen_ts DESC)")
 
-        # players_global
         cur.execute("""
-        CREATE TABLE IF NOT EXISTS players_global (
-            user_id      INTEGER PRIMARY KEY,
-            nickname     TEXT    NOT NULL COLLATE NOCASE,
-            created_ts   INTEGER NOT NULL,
-            last_seen_ts INTEGER NOT NULL
-        )
+            CREATE TABLE IF NOT EXISTS players_global(
+                user_id      INTEGER PRIMARY KEY,
+                nickname     TEXT    NOT NULL COLLATE NOCASE,
+                created_ts   INTEGER NOT NULL,
+                last_seen_ts INTEGER NOT NULL
+            )
         """)
-
-        # куда слать игровые анонсы из каждого чата
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS announce_routes (
-            src_chat_id   INTEGER PRIMARY KEY,   -- откуда пришло событие
-            dst_chat_id   INTEGER NOT NULL,      -- куда отправлять анонс
-            dst_topic_id  INTEGER NOT NULL DEFAULT 0  -- id топика (если форум-топик)
-        )
-        """)
-
-        # добавить class_name/level/xp в players_global при необходимости
         cur.execute("PRAGMA table_info(players_global)")
-        cols = [c[1] for c in cur.fetchall()]
-        if "class_name" not in cols:
+        pg_cols = [c[1] for c in cur.fetchall()]
+        if "class_name" not in pg_cols:
             cur.execute("ALTER TABLE players_global ADD COLUMN class_name TEXT")
-        if "level" not in cols:
+        if "level" not in pg_cols:
             cur.execute("ALTER TABLE players_global ADD COLUMN level INTEGER NOT NULL DEFAULT 1")
-        if "xp" not in cols:
+        if "xp" not in pg_cols:
             cur.execute("ALTER TABLE players_global ADD COLUMN xp INTEGER NOT NULL DEFAULT 0")
-
-
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_global_nick ON players_global(nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_global_seen ON players_global(last_seen_ts DESC)")
 
         cur.execute("""
-        CREATE TABLE IF NOT EXISTS memberships (
-            chat_id      INTEGER NOT NULL,
-            user_id      INTEGER NOT NULL,
-            last_seen_ts INTEGER NOT NULL,
-            PRIMARY KEY(chat_id, user_id),
-            FOREIGN KEY(user_id) REFERENCES players_global(user_id) ON DELETE CASCADE
-        )
+            CREATE TABLE IF NOT EXISTS memberships(
+                chat_id      INTEGER NOT NULL,
+                user_id      INTEGER NOT NULL,
+                last_seen_ts INTEGER NOT NULL,
+                PRIMARY KEY(chat_id, user_id),
+                FOREIGN KEY(user_id) REFERENCES players_global(user_id) ON DELETE CASCADE
+            )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_chat_seen ON memberships(chat_id, last_seen_ts DESC)")
 
-        # лучший ап по чату
+        # --- announce_routes ---
         cur.execute("""
-        CREATE TABLE IF NOT EXISTS best_achievements (
-            user_id   INTEGER NOT NULL,
-            chat_id   INTEGER NOT NULL,
-            item_name TEXT    NOT NULL,
-            level     INTEGER NOT NULL,
-            ts        INTEGER NOT NULL,
-            PRIMARY KEY (user_id, chat_id)
-        )
+            CREATE TABLE IF NOT EXISTS announce_routes(
+                src_chat_id  INTEGER PRIMARY KEY,
+                dst_chat_id  INTEGER NOT NULL,
+                dst_topic_id INTEGER NOT NULL DEFAULT 0
+            )
         """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_best_level ON best_achievements(chat_id, level DESC)")
 
-        # аудит
+        # --- audit_events ---
         cur.execute("""
-        CREATE TABLE IF NOT EXISTS audit_events (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts         INTEGER NOT NULL,
-            chat_id    INTEGER NOT NULL,
-            user_id    INTEGER NOT NULL,
-            user_name  TEXT    NOT NULL,
-            kind       TEXT    NOT NULL,
-            action     TEXT    NOT NULL,
-            payload    TEXT    NOT NULL
-        )
+            CREATE TABLE IF NOT EXISTS audit_events(
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts         INTEGER NOT NULL,
+                chat_id    INTEGER NOT NULL,
+                user_id    INTEGER NOT NULL,
+                user_name  TEXT    NOT NULL,
+                kind       TEXT    NOT NULL,
+                action     TEXT    NOT NULL,
+                payload    TEXT    NOT NULL
+            )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_user_ts ON audit_events(user_id, ts DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_chat_ts ON audit_events(chat_id, ts DESC)")
 
-        # миграция с legacy players -> global/memberships (однократно)
+        # --- migrate from legacy players -> players_global/memberships (one-time) ---
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='players'")
-        has_legacy = cur.fetchone() is not None
-        if has_legacy:
+        if cur.fetchone():
             cur.execute("SELECT COUNT(*) FROM players_global")
             empty = (cur.fetchone() or (0,))[0] == 0
             if empty:
@@ -272,6 +313,7 @@ def init_db():
         con.commit()
     finally:
         con.close()
+
 
 
 # ---------- токены и админы ----------
@@ -457,6 +499,19 @@ ARONDI           = "Аронди"
 BLOOD_JAMADHARS  = "Кровавые джамадхары"
 ORB_ZEPHYROS     = "Орб Зефироса"
 
+BATTLE_AXE            = "Боевой топор"
+MORGLAI               = "Морглай"
+RAVEN_LONGBOW         = "Длинный лук ворона"
+HUNTER_BOW            = "Охотничий лук"
+BLOOD_CLEAVER         = "Кровавый тесак"
+MAGE_SWORD            = "Меч мага"
+HELL_BLADE            = "Адский клинок"
+PRIEST_DARK_KATARS    = "Катары Темных жрецов"
+JUPITER_ORB           = "Орб Юпитера"
+PIERCING_WIND_ORB     = "Орб пронзительного ветра"
+MOONLIGHT_SWORD       = "Меч лунного света"
+RARKI_PRECISION_SWORD = "Меч точности Рарки"
+
 
 # --- сундуки/ключи (стэкаемые) ---
 GOLDEN_CHEST = "Золотой сундук"
@@ -629,6 +684,58 @@ EQUIP_CONFIG = {
     },
 }
 
+EQUIP_CONFIG.update({
+    BATTLE_AXE: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:33, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:50, 7:25, 8:20, 9:16},
+    },
+    MORGLAI: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:20, 9:16},
+    },
+    RAVEN_LONGBOW: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:20, 9:16},
+    },
+    HUNTER_BOW: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:20, 9:16},
+    },
+    BLOOD_CLEAVER: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:14, 9:11},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:16, 9:12},
+    },
+    MAGE_SWORD: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:33, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:50, 7:25, 8:20, 9:16},
+    },
+    HELL_BLADE: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:14, 9:11},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:16, 9:12},
+    },
+    PRIEST_DARK_KATARS: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:14, 9:11},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:16, 9:12},
+    },
+    JUPITER_ORB: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:33, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:50, 7:25, 8:20, 9:16},
+    },
+    PIERCING_WIND_ORB: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:33, 7:20, 8:12, 9:10},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:50, 7:25, 8:14, 9:11},
+    },
+    MOONLIGHT_SWORD: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    RARKI_PRECISION_SWORD: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+})
+
+
 # из какого в какое и шанс, %
 RING_UPGRADES = {
     RING_STR:        (RING_STR_GLOW,     20),
@@ -723,7 +830,13 @@ KEY_DROP_PCT   = float(os.getenv("KEY_DROP_PCT", "2.5"))
 CHEST_DROP_PCT = float(os.getenv("CHEST_DROP_PCT", "2.5"))
 
 CATEGORIES = {
-    "Оружия":      [HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER, BROAD_SWORD, GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS],
+    "Оружия": [
+        HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
+        BROAD_SWORD, GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS,
+        BATTLE_AXE, MORGLAI, RAVEN_LONGBOW, HUNTER_BOW, BLOOD_CLEAVER, MAGE_SWORD,
+        HELL_BLADE, PRIEST_DARK_KATARS, JUPITER_ORB, PIERCING_WIND_ORB,
+        MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
+    ],
     "Доспехи":     [ARMOR, CHAIN_ARMOR, DARK_ARMOR],
     "Снаряжение":  [SHIELD],
     "Плащи":       [WINGS],
@@ -735,9 +848,11 @@ CATEGORIES = {
         RING_AGI, RING_AGI_GLOW, RING_AGI_SHINY, RING_AGI_HIGH,
         RING_INT, RING_INT_GLOW, RING_INT_SHINY, RING_INT_HIGH,
         RING_COPPER, RING_BRONZE, RING_ANTIPARAL, RING_BRAVERY,
-        RING_DESTRUCTION, RING_RAGE
+        RING_DESTRUCTION, RING_RAGE,
     ],
 }
+
+
 
 # --- классы игроков ---
 CLASS_KNIGHT      = "Рыцарь"
@@ -787,6 +902,24 @@ CLASS_ALLOWED: Dict[str, Set[str]] = {
         CHAIN_ARMOR, SHIELD, WINGS, HELMET, GLOVES, BOOTS,
     },
 }
+
+CLASS_ALLOWED[CLASS_KNIGHT].update({
+    BATTLE_AXE, MORGLAI, MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
+})
+CLASS_ALLOWED[CLASS_RANGER].update({
+    RAVEN_LONGBOW, HUNTER_BOW, MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
+})
+CLASS_ALLOWED[CLASS_MAGE].update({
+    BLOOD_CLEAVER, MAGE_SWORD, MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
+})
+CLASS_ALLOWED[CLASS_ASSASSIN].update({
+    HELL_BLADE, PRIEST_DARK_KATARS,
+})
+CLASS_ALLOWED[CLASS_SUMMONER].update({
+    JUPITER_ORB, PIERCING_WIND_ORB, MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
+})
+
+CLASSLESS_CATEGORIES = {"Кольца"}
 
 # запрещённые сочетания щита с конкретным оружием
 KNIGHT_NO_SHIELD_WEAPONS = {HALBERD, DAMASCUS_HALBERD}
@@ -1098,6 +1231,22 @@ ALL_SLOTS = [
     SLOT_RING1, SLOT_RING2,            # <-- добавлено
 ]
 
+SLOT_LABELS = {
+    SLOT_WEAPON: "Оружие",
+    SLOT_HELMET: "Шлем",
+    SLOT_GLOVES: "Перчатки",
+    SLOT_BOOTS:  "Сапоги",
+    SLOT_CLOAK:  "Плащ",
+    SLOT_ARMOR:  "Доспех",
+    SLOT_GEAR:   "Снаряжение",
+    SLOT_RING1:  "Кольцо 1",
+    SLOT_RING2:  "Кольцо 2",
+}
+
+def slot_display_name(slot: str) -> str:
+    return SLOT_LABELS.get(slot, slot)
+
+
 # маппинг имени предмета к слоту
 def slot_for_item(item_name: str) -> Optional[str]:
     # Оружие
@@ -1106,6 +1255,10 @@ def slot_for_item(item_name: str) -> Optional[str]:
         DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD,
         GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS,
         BROAD_SWORD,  # <-- добавлено
+        # NEW:
+        BATTLE_AXE, MORGLAI, RAVEN_LONGBOW, HUNTER_BOW, BLOOD_CLEAVER, MAGE_SWORD,
+        HELL_BLADE, PRIEST_DARK_KATARS, JUPITER_ORB, PIERCING_WIND_ORB,
+        MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
     }:
         return SLOT_WEAPON
 
@@ -1144,36 +1297,143 @@ def slot_for_item(item_name: str) -> Optional[str]:
 
     return None
 
+# ----- Классы (коды и подписи) -----
+CLASS_BUTTONS = [
+    ("k", "Рыцарь"),
+    ("r", "Рейнджер"),
+    ("m", "Маг"),
+    ("a", "Ассасин"),
+    ("s", "Призыватель"),
+]
+
+# Обратный поиск: подпись -> код (на всякий)
+CLASS_NAME_TO_CODE = {title: code for code, title in CLASS_BUTTONS}
+
+# ----- Маппинг code -> item_name (тот же, что в ветке 'cr') -----
+CODE_TO_ITEM = {
+    "h": HALBERD,
+    "a": ARMOR,
+    "w": WINGS,
+    "helmet": HELMET,
+    "boots": BOOTS,
+    "gloves": GLOVES,
+    "ts": TWO_HANDED_SWORD,
+    "shield": SHIELD,
+    "bow": ELF_BOW,
+    "katars": HELL_KATARS,
+    "esword": ELF_SWORD,
+    "dhal": DAMASCUS_HALBERD,
+    "jam": JAMADHARS,
+    "ifrit": IFRIT_SWORD,
+    "orb": ORB_SUMMONER,
+    "bs": BROAD_SWORD,
+    "chain": CHAIN_ARMOR,
+    "dark_arm": DARK_ARMOR,
+    "dark_mask": DARK_MASK,
+    "dark_gloves": DARK_GLOVES,
+    "dark_boots": DARK_BOOTS,
+    "gnome_gun": GNOME_GUN,
+    "anglahel": ANGLAHEL,
+    "arondi": ARONDI,
+    "bjam": BLOOD_JAMADHARS,
+    "orb_zef": ORB_ZEPHYROS,
+    "r_str": RING_STR,
+    "r_agi": RING_AGI,
+    "r_int": RING_INT,
+    "r_cu": RING_COPPER,
+    "baxe": BATTLE_AXE,
+    "morg": MORGLAI,
+    "raven_bow": RAVEN_LONGBOW,
+    "hunt_bow": HUNTER_BOW,
+    "bcleaver": BLOOD_CLEAVER,
+    "msword": MAGE_SWORD,
+    "hblade": HELL_BLADE,
+    "pdkatars": PRIEST_DARK_KATARS,
+    "jorb": JUPITER_ORB,
+    "wind_orb": PIERCING_WIND_ORB,
+    "moon_sword": MOONLIGHT_SWORD,
+    "rarki_sword": RARKI_PRECISION_SWORD,
+}
+
+# --- helper: нормализуем категорию в список КОДОВ ---
+ITEM_TO_CODE = {v: k for k, v in CODE_TO_ITEM.items()}  # инверсия
+
+def code_for_item(name: str) -> str:
+    return ITEM_TO_CODE.get(name, "x")
+
+def _codes_from_category(cat_name: str) -> list[str]:
+    raw = CATEGORIES.get(cat_name, [])
+    out: list[str] = []
+    for name in raw:                 # здесь CATEGORIES содержит ИМЕНА
+        code = code_for_item(name)   # → получаем код
+        if code in CODE_TO_ITEM:
+            out.append(code)
+    return out
+
+# ----- Категории → список кодов предметов (как просили: разнести по разделам) -----
+# Порядок соответствует списку в /help: Оружия, Доспехи, Снаряжение, Плащи, Шлемы, Сапоги, Перчатки
+# вместо переопределения CATEGORIES
+CATEGORIES_CODES: dict[str, list[str]] = {
+    "Оружия": [
+        "ts","bow","katars","esword","dhal","jam","ifrit","orb","bs",
+        "gnome_gun","anglahel","arondi","bjam","orb_zef",
+        "baxe","morg","raven_bow","hunt_bow","bcleaver","msword","hblade",
+        "pdkatars","jorb","wind_orb","moon_sword","rarki_sword","h",
+    ],
+    "Доспехи": ["a","chain","dark_arm"],
+    "Снаряжение": ["shield"],
+    "Плащи": ["w"],
+    "Шлемы": ["helmet","dark_mask"],
+    "Сапоги": ["boots","dark_boots"],
+    "Перчатки": ["gloves","dark_gloves"],
+    "Кольца": ["r_str","r_agi","r_int","r_cu"],
+}
+CATEGORY_ORDER = list(CATEGORIES_CODES.keys())
+
 
 
 def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
     table = EQUIP_CONFIG.get(item_name, {}).get(mode, {})
     return table.get(next_level, 0)
 
-def initial_level_for(item_name: str) -> int:
-    # Тёмный сет стартует с +4
-    DARK_START = {DARK_ARMOR, DARK_MASK, DARK_GLOVES, DARK_BOOTS}
-    if item_name in DARK_START:
-        return 4
+# --- базовые наборы имён для стартовых уровней ---
+WEAPON_L3 = {
+    TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, DAMASCUS_HALBERD,
+    JAMADHARS, IFRIT_SWORD, ORB_SUMMONER, BROAD_SWORD,
+    GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS,
+    BATTLE_AXE, MORGLAI, RAVEN_LONGBOW, HUNTER_BOW, BLOOD_CLEAVER,
+    MAGE_SWORD, HELL_BLADE, PRIEST_DARK_KATARS, JUPITER_ORB,
+    PIERCING_WIND_ORB, MOONLIGHT_SWORD, RARKI_PRECISION_SWORD, HALBERD,
+}
 
-    # Оружие — +3
-    WEAPON_SET = set(CATEGORIES.get("Оружия", [])) | {
-        DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD,
-        GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS,
-        ORB_SUMMONER
-    }
-    if item_name in WEAPON_SET:
-        return 3
+ASSASSIN_L4 = {
+    HELL_KATARS, JAMADHARS, PRIEST_DARK_KATARS, HELL_BLADE,
+    # если есть ассасинский специфический сет/броня — добавь сюда по имени
+}
 
-    if _is_ring(item_name):
+# ОСТАВИТЬ эту версию (раняя, без пробелов перед +)
+def _initial_plus_for_template(name: str) -> int:
+    if _is_ring(name): return 0
+    if _is_weapon(name): return 3
+    if name in {DARK_ARMOR, DARK_MASK, DARK_GLOVES, DARK_BOOTS}: return 4
+    if _is_armorish(name) or _is_cloak(name): return 2
+    return 0
+
+def initial_level_for(template_name: str) -> int:
+    return _initial_plus_for_template(template_name)
+
+def _base_plus_for(name: str) -> int:
+    try:
+        return max(0, int(initial_level_for(name)))
+    except Exception:
         return 0
 
-    # Прочее (доспехи и т.п.) — +2
-    for cat_name, items in CATEGORIES.items():
-        if cat_name != "Оружия" and item_name in items:
-            return 2
+def _label_with_base_plus(item_name: str) -> str:
+    if _is_ring(item_name):
+        return item_name
+    bp = _base_plus_for(item_name)
+    return f"{item_name}+{bp}" if bp > 0 else item_name
 
-    return 0
 
 
 
@@ -1392,7 +1652,7 @@ def _user_from_dict(d: dict) -> UserState:
 STATES: Dict[Tuple[int, int], UserState] = {}
 
 def load_user_state(chat_id: int, user_id: int) -> UserState:
-    key = (chat_id, user_id)
+    key = (_state_chat(chat_id), user_id)
     u = STATES.get(key)
     if u is not None:
         return u
@@ -1400,30 +1660,29 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        # 1) состояние для этого чата
-        cur.execute("SELECT data FROM states WHERE user_id=? AND chat_id=?", (user_id, chat_id))
+        # 1) состояние для этого чата (для глобального состояния вернётся 0)
+        real_chat = _state_chat(chat_id)
+        cur.execute(
+            "SELECT data FROM states WHERE user_id=? AND chat_id=?",
+            (user_id, real_chat)
+        )
         row = cur.fetchone()
 
         # 2) если нет — берём последнее по любому чату и зеркалим в текущий
         if not row:
-            cur.execute("""
-                SELECT data FROM states
-                WHERE user_id=?
-                ORDER BY rowid DESC
-                LIMIT 1
-            """, (user_id,))
+            cur.execute(
+                "SELECT data FROM states WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
+                (user_id,)
+            )
             row_any = cur.fetchone()
             if row_any:
-                try:
-                    data = row_any[0]
-                    cur.execute(
-                        "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
-                        (user_id, chat_id, data)
-                    )
-                    con.commit()
-                    row = (data,)
-                except Exception:
-                    row = row_any
+                data = row_any[0]
+                cur.execute(
+                    "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
+                    (user_id, real_chat, data)
+                )
+                con.commit()
+                row = (data,)
     finally:
         con.close()
 
@@ -1437,7 +1696,7 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
     else:
         u = UserState()
 
-    # подтянем размер инвентаря от уровня (без лишних записей в БД)
+    # подтянуть ёмкость инвентаря от уровня
     try:
         lvl, _, _ = get_player_progress(user_id)
         desired = compute_inv_capacity_for_level(25, lvl)
@@ -1449,8 +1708,9 @@ def load_user_state(chat_id: int, user_id: int) -> UserState:
     STATES[key] = u
     return u
 
+
 def save_user_state(chat_id: int, user_id: int):
-    key = (chat_id, user_id)
+    key = (_state_chat(chat_id), user_id)
     u = STATES.get(key)
     if u is None:
         return
@@ -1458,16 +1718,16 @@ def save_user_state(chat_id: int, user_id: int):
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
+        real_chat = _state_chat(chat_id)
         cur.execute(
             "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
-            (user_id, chat_id, data)
+            (user_id, real_chat, data)
         )
         con.commit()
     finally:
         con.close()
 
-
-# ---------- лог апгрейдов (один раз) ----------
+# ---------- лог апгрейдов (только запись, без объявлений) ----------
 def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
                         item_name: str, from_lvl: int, to_lvl: int,
                         mode: str, roll: int, chance: int) -> None:
@@ -1502,15 +1762,10 @@ def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
     except Exception:
         logging.exception("write log file failed")
 
-    # 3) Уведомление в админ-чат
-    if ADMIN_LOG_CHAT_ID > 0 and BOT_SINGLETON:
-        try:
-            mode_ru = "благая" if mode == "blessed" else "обычный"
-            text = (f"✅ {user_name} (id:{user_id}) — {item_name} +{from_lvl}→+{to_lvl} "
-                    f"| {mode_ru}, шанс {chance}%, бросок {roll}")
-            asyncio.create_task(BOT_SINGLETON.send_message(ADMIN_LOG_CHAT_ID, text))
-        except Exception:
-            pass
+    # 3) НИЧЕГО не отправляем в чаты — панель игрока обновится отдельной логикой
+    return
+
+
 
 def log_chest_reward(*, chat_id: int, user_id: int, user_name: str, reward_text: str) -> None:
     con = sqlite3.connect(DB_PATH)
@@ -1662,40 +1917,40 @@ def fetch_recent_upgrades(limit: int = 20) -> List[Tuple]:
         con.close()
 
 def get_best_achievement(chat_id: int, user_id: int) -> Optional[Tuple[str, int]]:
+    """Глобальный рекорд пользователя: читаем из best_achievements при chat_id=0."""
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
         cur.execute("""
-            SELECT item_name, level FROM best_achievements
-            WHERE user_id=? AND chat_id=?
-        """, (user_id, chat_id))
+            SELECT item_name, level
+            FROM best_achievements
+            WHERE user_id=? AND chat_id=0
+            ORDER BY level DESC, ts DESC
+            LIMIT 1
+        """, (user_id,))
         row = cur.fetchone()
         return (row[0], int(row[1])) if row else None
     finally:
         con.close()
 
 def maybe_update_best(chat_id: int, user_id: int, item_name: str, level: int) -> bool:
-    """Вернёт True, если обновили рекорд."""
+    """Глобальный рекорд: пишем только в строку с chat_id=0."""
     now = int(time.time())
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        cur.execute("""
-            SELECT level FROM best_achievements
-            WHERE user_id=? AND chat_id=?
-        """, (user_id, chat_id))
+        cur.execute("SELECT level FROM best_achievements WHERE user_id=? AND chat_id=0", (user_id,))
         row = cur.fetchone()
         if row and int(row[0]) >= level:
             return False
-        # либо нет записи, либо новый рекорд
         cur.execute("""
             INSERT INTO best_achievements(user_id, chat_id, item_name, level, ts)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, 0, ?, ?, ?)
             ON CONFLICT(user_id, chat_id) DO UPDATE SET
                 item_name=excluded.item_name,
                 level=excluded.level,
                 ts=excluded.ts
-        """, (user_id, chat_id, item_name, level, now))
+        """, (user_id, item_name, level, now))
         con.commit()
         return True
     finally:
@@ -1852,16 +2107,6 @@ def _safe_set_last_template(u, template_name: str):
     except Exception:
         pass
 
-def _initial_plus_for_template(template_name: str) -> int:
-    """
-    Возвращает стартовый уровень заточки для шаблона (оружие с +3, тёмные наборы с +4 и т.п.).
-    Подгони к своей логике, если уже есть аналог.
-    """
-    try:
-        tmpl = ITEMS.get(template_name) or TEMPLATES.get(template_name)
-        cat = tmpl.get("category", "").lower() if tmpl else ""
-        name = (tmpl.get("name") if tmpl else template_name).lower()
-
         if cat == "оружие":
             return 3
         # «тёмные» части экипировки
@@ -1992,7 +2237,7 @@ async def set_busy_ui(message: Message, owner_id: int, user_name: str, u: UserSt
 # --- локи и кулдаун ---
 USER_LOCKS: Dict[Tuple[int, int], asyncio.Lock] = {}
 def get_lock(chat_id: int, user_id: int) -> asyncio.Lock:
-    key = (chat_id, user_id)
+    key = (_state_chat(chat_id), user_id)
     lock = USER_LOCKS.get(key)
     if lock is None:
         lock = asyncio.Lock()
@@ -2062,6 +2307,71 @@ def decode_class_code(code: str) -> Optional[str]:
         "kn": CLASS_KNIGHT, "ra": CLASS_RANGER, "mg": CLASS_MAGE, "as": CLASS_ASSASSIN, "sm": CLASS_SUMMONER
     }.get(code)
 
+def kb_create_class_gate(owner_id: int, cat_index: int, pclass: str | None) -> InlineKeyboardMarkup:
+    """
+    Первый экран после выбора раздела: даём выбрать фильтр по классу.
+    Кнопки: Мой класс, Все классы, и отдельно 5 классов.
+    """
+    mine_title = f"Мой класс: {pclass}" if pclass else "Мой класс: —"
+    rows = [
+        [InlineKeyboardButton(text=mine_title, callback_data=f"u:{owner_id}:crlist:{cat_index}:mine:0")],
+        [InlineKeyboardButton(text="Все классы", callback_data=f"u:{owner_id}:crlist:{cat_index}:all:0")],
+    ]
+    # Отдельные классы
+    line: list[InlineKeyboardButton] = []
+    for code, title in CLASS_BUTTONS:
+        line.append(InlineKeyboardButton(text=title, callback_data=f"u:{owner_id}:crlist:{cat_index}:cls:{code}:0"))
+        if len(line) == 3:
+            rows.append(line)
+            line = []
+    if line:
+        rows.append(line)
+
+    # Назад к разделам
+    rows.append([InlineKeyboardButton(text="⬅ К разделам", callback_data=f"u:{owner_id}:choose")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# Пагинация для списка предметов
+CREATE_PAGE_SIZE = 10  # вертикальный список
+
+def kb_create_items_for_class(
+    owner_id: int,
+    cat_index: int,
+    filter_key: str,
+    page: int,
+    items: list[tuple[str, str]],
+) -> InlineKeyboardMarkup:
+    # сортировка по названию
+    items_sorted = sorted(items, key=lambda x: x[1])
+
+    start = page * CREATE_PAGE_SIZE
+    end = start + CREATE_PAGE_SIZE
+    slice_items = items_sorted[start:end]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for code, item_name in slice_items:
+        label = _label_with_base_plus(item_name)   # <-- вот здесь добавили "+N"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"u:{owner_id}:cr:{code}")])
+
+    # навигация
+    total_pages = max(0, (len(items_sorted) - 1) // CREATE_PAGE_SIZE)
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="« Назад", callback_data=f"u:{owner_id}:crlist:{cat_index}:{filter_key}:{page-1}"))
+    if page < total_pages:
+        nav.append(InlineKeyboardButton(text="Вперёд »", callback_data=f"u:{owner_id}:crlist:{cat_index}:{filter_key}:{page+1}"))
+    if nav:
+        rows.append(nav)
+
+    # фильтр / назад
+    rows.append([InlineKeyboardButton(text="Изменить фильтр", callback_data=f"u:{owner_id}:crcat:{cat_index}")])
+    rows.append([InlineKeyboardButton(text="⬅ К разделам", callback_data=f"u:{owner_id}:choose")])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+
 
 def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
     cats = list(CATEGORIES.keys())
@@ -2069,7 +2379,7 @@ def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
     cat_name = cats[cat_index]
 
     # показываем только базовые кольца (без грейдов)
-    items = BASIC_RINGS if cat_name == "Кольца" else CATEGORIES[cat_name]
+    items = BASIC_RINGS if cat_name == "Кольца" else [CODE_TO_ITEM[c] for c in CATEGORIES[cat_name]]
 
     def code_for(name: str) -> str:
         if name == HALBERD:          return "h"
@@ -2103,12 +2413,26 @@ def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
         if name == RING_AGI:         return "r_agi"
         if name == RING_INT:         return "r_int"
         if name == RING_COPPER:      return "r_cu"
+        if name == BATTLE_AXE:            return "baxe"
+        if name == MORGLAI:               return "morg"
+        if name == RAVEN_LONGBOW:         return "raven_bow"
+        if name == HUNTER_BOW:            return "hunt_bow"
+        if name == BLOOD_CLEAVER:         return "bcleaver"
+        if name == MAGE_SWORD:            return "msword"
+        if name == HELL_BLADE:            return "hblade"
+        if name == PRIEST_DARK_KATARS:    return "pdkatars"
+        if name == JUPITER_ORB:           return "jorb"
+        if name == PIERCING_WIND_ORB:     return "wind_orb"
+        if name == MOONLIGHT_SWORD:       return "moon_sword"
+        if name == RARKI_PRECISION_SWORD: return "rarki_sword"
         return "x"
 
     rows: List[List[InlineKeyboardButton]] = []
     for it in items:
-        lvl = initial_level_for(it)
-        text = f"Создать {it}" if _is_ring(it) else f"Создать {it} +{lvl}"
+        if _is_ring(it):
+            text = f"Создать {it}"
+        else:
+            text = _label_with_base_plus(it)
         rows.append([
             InlineKeyboardButton(
                 text=text,
@@ -2118,6 +2442,7 @@ def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
 
     rows.append([InlineKeyboardButton(text="⬅ К разделам", callback_data=f"u:{owner_id}:choose")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def code_for_item(name: str) -> str:
     if name == HALBERD:           return "h"
@@ -2146,6 +2471,19 @@ def code_for_item(name: str) -> str:
     if name == ARONDI:            return "arondi"
     if name == BLOOD_JAMADHARS:   return "bjam"
     if name == ORB_ZEPHYROS:      return "orb_zef"
+    if name == BATTLE_AXE:            return "baxe"
+    if name == MORGLAI:               return "morg"
+    if name == RAVEN_LONGBOW:         return "raven_bow"
+    if name == HUNTER_BOW:            return "hunt_bow"
+    if name == BLOOD_CLEAVER:         return "bcleaver"
+    if name == MAGE_SWORD:            return "msword"
+    if name == HELL_BLADE:            return "hblade"
+    if name == PRIEST_DARK_KATARS:    return "pdkatars"
+    if name == JUPITER_ORB:           return "jorb"
+    if name == PIERCING_WIND_ORB:     return "wind_orb"
+    if name == MOONLIGHT_SWORD:       return "moon_sword"
+    if name == RARKI_PRECISION_SWORD: return "rarki_sword"
+
 
     if name == RING_STR:         return "r_str"
     if name == RING_STR_GLOW:    return "r_str_g"
@@ -2244,6 +2582,34 @@ def inventory_text(u: UserState, page: int) -> str:
         lines.append(f"{idx+1}. {item_label(it)}")
     return "\n".join(lines)
 
+# сколько предметов показывать на странице в меню создания
+CR_PAGE_SIZE = 12
+
+def _category_names() -> list[str]:
+    # Единая точка истины (совпадает с /help)
+     return list(CATEGORIES.keys())
+
+def _filter_items_for_class(code_list: List[str], class_name: Optional[str]) -> List[tuple[str, str]]:
+    """
+    Принимает список КОДОВ, возвращает [(code, item_name)] отфильтрованный по классу.
+    Для колец фильтр по классу не применяется.
+    Сортировка по алфавиту имени предмета.
+    """
+    pairs: List[tuple[str, str]] = []
+    for code in code_list:
+        name = CODE_TO_ITEM.get(code)
+        if not name:
+            continue
+        if class_name and not _is_ring(name) and not is_item_allowed_for_class(class_name, name):
+            continue
+        pairs.append((code, name))
+    pairs.sort(key=lambda t: t[1])  # по названию
+    return pairs
+
+
+
+
+
 def kb_inventory(owner_id: int, u: UserState, page: int) -> InlineKeyboardMarkup:
     rows = []
     total = len(u.inventory)
@@ -2297,36 +2663,33 @@ def kb_broken(owner_id: int) -> InlineKeyboardMarkup:
 
 
 def kb_equipment(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
-    names = {
-        SLOT_WEAPON: "Оружие",
-        SLOT_HELMET: "Шлем",
-        SLOT_GLOVES: "Перчатки",
-        SLOT_BOOTS:  "Сапоги",
-        SLOT_CLOAK:  "Плащ",
-        SLOT_ARMOR:  "Доспех",
-        SLOT_GEAR:   "Снаряжение",
-        SLOT_RING1:  "Кольцо 1",
-        SLOT_RING2:  "Кольцо 2",
-    }
-    # ... остальное без изменений ...
-
     rows: List[List[InlineKeyboardButton]] = []
-
-    # важна правильная индентация ↓↓↓
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
-        label = f"{names[slot]}: {item_label(it)}" if it else f"{names[slot]}: —"
-        rows.append([InlineKeyboardButton(text=label, callback_data=f"u:{owner_id}:gear:noop")])
+        label = SLOT_LABELS.get(slot, slot)
+        text = f"{label}: {item_label(it) if it else '—'}"
+        # по клику откроется выбор подходящих предметов для ЭТОГО слота
+        rows.append([
+            InlineKeyboardButton(
+                text=text,
+                callback_data=f"u:{owner_id}:gear:choose:{slot}:0"
+            )
+        ])
         if it:
             rows.append([
                 InlineKeyboardButton(
-                    text=f"Снять ({names[slot]})",
+                    text=f"Снять ({label})",
                     callback_data=f"u:{owner_id}:gear:unequip:{slot}"
-                )
+                ),
+                InlineKeyboardButton(
+                    text=f"Заменить ({label})",
+                    callback_data=f"u:{owner_id}:gear:choose:{slot}:0"
+                ),
             ])
-
     rows.append([InlineKeyboardButton(text="⬅ Вернуться к панели", callback_data=f"u:{owner_id}:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 
 def _pick_ring_slot(u: UserState) -> str:
     # сначала пробуем свободные…
@@ -2432,28 +2795,170 @@ def equip_current_item(u: UserState, owner_id: int) -> Tuple[bool, str]:
     else:
         return True, f"Надето: {item_label(putting_on)}"
 
+def _can_equip_in_slot(u: UserState, it: ItemState, slot: str, owner_id: int) -> Tuple[bool, str]:
+    """Проверяет: подходит ли предмет для слота и класса + ограничения со щитом."""
+    if not it or not it.alive:
+        return False, "Сломанный или пустой предмет"
+
+    pclass = get_player_class(owner_id)
+    if not is_item_allowed_for_class(pclass, it.name):
+        return False, "Этот предмет не подходит твоему классу"
+
+    # Проверка соответствия слоту
+    item_slot = slot_for_item(it.name)
+    if item_slot == "ring":
+        if slot not in (SLOT_RING1, SLOT_RING2):
+            return False, "Кольцо можно надеть только в слот кольца"
+    else:
+        if item_slot != slot:
+            return False, "Этот предмет не подходит этому слоту"
+
+    # Комбо-ограничения щита
+    # если надеваем оружие — смотрим текущий щит
+    if slot == SLOT_WEAPON:
+        cur_shield = u.equipment.get(SLOT_GEAR)
+        if cur_shield and cur_shield.name == SHIELD and not _shield_combo_allowed(pclass, it.name):
+            return False, "Нельзя носить это оружие вместе со щитом"
+    # если надеваем щит — смотрим текущее оружие
+    if slot == SLOT_GEAR and it.name == SHIELD:
+        cur_weapon = u.equipment.get(SLOT_WEAPON)
+        if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
+            return False, "Нельзя носить щит с этим оружием"
+
+    return True, ""
+
+
+def _candidate_items_for_slot(u: UserState, slot: str, owner_id: int) -> Tuple[List[Tuple[int, ItemState]], Optional[ItemState]]:
+    """
+    Возвращает:
+      - список из инвентаря: [(inv_index, item), ...] подходящих предметов
+      - предмет из руки (u.item), если он подходит (или None)
+    """
+    inv_candidates: List[Tuple[int, ItemState]] = []
+    for idx, it in enumerate(u.inventory):
+        ok, _ = _can_equip_in_slot(u, it, slot, owner_id)
+        if ok:
+            inv_candidates.append((idx, it))
+
+    hand_ok: Optional[ItemState] = None
+    if u.item:
+        ok, _ = _can_equip_in_slot(u, u.item, slot, owner_id)
+        if ok:
+            hand_ok = u.item
+
+    return inv_candidates, hand_ok
+
+
+def equip_from_inventory_to_slot(u: UserState, inv_idx: int, slot: str, owner_id: int) -> Tuple[bool, str]:
+    """Надеть предмет из инвентаря в указанный слот (с обменом с текущим в слоте)."""
+    if inv_idx < 0 or inv_idx >= len(u.inventory):
+        return False, "Нет такого слота в инвентаре"
+
+    it = u.inventory[inv_idx]
+    ok, reason = _can_equip_in_slot(u, it, slot, owner_id)
+    if not ok:
+        return False, reason
+
+    cur = u.equipment.get(slot)
+    # проверка места: если в слоте уже что-то есть — оно вернётся в инвентарь
+    need_space = 1 if cur else 0
+    if len(u.inventory) - 1 + need_space > u.inv_capacity:
+        return False, "Нет места в инвентаре для замены"
+
+    chosen = u.inventory.pop(inv_idx)
+    if cur:
+        u.inventory.append(cur)
+    u.equipment[slot] = chosen
+    return True, f"Надето: {item_label(chosen)}" if not cur else f"Переодето: {item_label(chosen)} ⇄ {item_label(cur)}"
+
+
+def equip_from_hand_to_slot(u: UserState, slot: str, owner_id: int) -> Tuple[bool, str]:
+    """Надеть предмет из руки в указанный слот (обмен с текущим в слоте)."""
+    if u.item is None:
+        return False, "В руках нет предмета"
+    if not u.item.alive:
+        return False, "Сломанный предмет нельзя надеть"
+
+    it = u.item
+    ok, reason = _can_equip_in_slot(u, it, slot, owner_id)
+    if not ok:
+        return False, reason
+
+    cur = u.equipment.get(slot)
+    u.equipment[slot] = it
+    u.item = cur  # обмен: то, что было в слоте, уходит «в руки»
+    if cur:
+        return True, f"Переодето: {item_label(it)} ⇄ {item_label(cur)}"
+    else:
+        return True, f"Надето: {item_label(it)}"
+
+def set_announce_route(src_chat_id: int, dst_chat_id: int, dst_topic_id: int = 0) -> None:
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("""
+            INSERT INTO announce_routes (src_chat_id, dst_chat_id, dst_topic_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(src_chat_id) DO UPDATE SET
+                dst_chat_id=excluded.dst_chat_id,
+                dst_topic_id=excluded.dst_topic_id
+        """, (int(src_chat_id), int(dst_chat_id), int(dst_topic_id or 0)))
+        con.commit()
+    finally:
+        con.close()
+
 
 
 def _equipment_summary(u: UserState) -> str:
-    names = {
-        SLOT_WEAPON: "Оружие",
-        SLOT_HELMET: "Шлем",
-        SLOT_GLOVES: "Перчатки",
-        SLOT_BOOTS:  "Сапоги",
-        SLOT_CLOAK:  "Плащ",
-        SLOT_ARMOR:  "Доспех",
-        SLOT_GEAR:   "Снаряжение",
-        SLOT_RING1:  "Кольцо 1",   # 👈
-        SLOT_RING2:  "Кольцо 2",   # 👈
-    }
-    lines: List[str] = []
+    lines = []
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
-        if it:
-            lines.append(f"{names[slot]}: {item_label(it)}")
-        else:
-            lines.append(f"{names[slot]}: —")
+        label = SLOT_LABELS.get(slot, slot)
+        lines.append(f"{label}: {item_label(it) if it else '—'}")
     return "\n".join(lines)
+
+PICK_PAGE_SIZE = 6
+
+def kb_pick_for_slot(owner_id: int, u: UserState, slot: str, page: int,
+                     inv_candidates: List[Tuple[int, ItemState]],
+                     hand_candidate: Optional[ItemState]) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = []
+
+    start = page * PICK_PAGE_SIZE
+    end = min(start + PICK_PAGE_SIZE, len(inv_candidates))
+
+    # кандидат из руки (если есть) — в самом верху
+    if hand_candidate:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"С руки: {item_label(hand_candidate)}",
+                callback_data=f"u:{owner_id}:gear:use:{slot}:hand:{page}"
+            )
+        ])
+
+    if not inv_candidates and not hand_candidate:
+        rows.append([InlineKeyboardButton(text="Нет подходящих предметов", callback_data=f"u:{owner_id}:gear:noop")])
+    else:
+        for i in range(start, end):
+            inv_idx, it = inv_candidates[i]
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"Инв. #{inv_idx+1}: {item_label(it)}",
+                    callback_data=f"u:{owner_id}:gear:use:{slot}:inv:{inv_idx}:{page}"
+                )
+            ])
+
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="« Назад", callback_data=f"u:{owner_id}:gear:choose:{slot}:{page-1}"))
+        if end < len(inv_candidates):
+            nav.append(InlineKeyboardButton(text="Вперёд »", callback_data=f"u:{owner_id}:gear:choose:{slot}:{page+1}"))
+        if nav:
+            rows.append(nav)
+
+    rows.append([InlineKeyboardButton(text="⬅ Назад к экипировке", callback_data=f"u:{owner_id}:gear:open")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 
 
@@ -3069,6 +3574,22 @@ GRANT_CODES = {
 
 }
 
+GRANT_CODES.update({
+    "baxe":         ("equip", BATTLE_AXE),
+    "morg":         ("equip", MORGLAI),
+    "raven_bow":    ("equip", RAVEN_LONGBOW),
+    "hunt_bow":     ("equip", HUNTER_BOW),
+    "bcleaver":     ("equip", BLOOD_CLEAVER),
+    "msword":       ("equip", MAGE_SWORD),
+    "hblade":       ("equip", HELL_BLADE),
+    "pdkatars":     ("equip", PRIEST_DARK_KATARS),
+    "jorb":         ("equip", JUPITER_ORB),
+    "wind_orb":     ("equip", PIERCING_WIND_ORB),
+    "moon_sword":   ("equip", MOONLIGHT_SWORD),
+    "rarki_sword":  ("equip", RARKI_PRECISION_SWORD),
+})
+
+
 def grant_to_user(chat_id: int, user_id: int, kind: str, name: str, amount: int) -> Tuple[bool, str]:
     """
     kind: 'equip' → кладём предмет в инвентарь с уровнем = amount
@@ -3093,6 +3614,19 @@ def grant_to_user(chat_id: int, user_id: int, kind: str, name: str, amount: int)
 
     else:
         return False, "Неизвестный тип выдачи"
+
+# быстрый показ экрана экипировки: /gear и /eq
+@router.message(Command("gear", "eq"))
+async def cmd_gear(message: Message):
+    chat_id = message.chat.id
+    user = message.from_user
+    owner_id = user.id
+    ensure_player(chat_id, owner_id, user.full_name)
+
+    u = load_user_state(chat_id, owner_id)
+    text = "Экипировка:\n" + _equipment_summary(u)
+    await message.answer(text, reply_markup=kb_equipment(owner_id, u))
+
 
 @router.message(Command("grant"))
 async def cmd_grant(m: Message):
@@ -3240,13 +3774,95 @@ async def callbacks(cq: CallbackQuery):
         return
 
     # Если уже что-то обрабатывается — разрешаем только безопасные действия
-    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew")
+    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew", "gear", "gear:open", "gear:noop")
     if u.busy and action not in SAFE_WHEN_BUSY:
         await safe_answer(cq, "Подождите, идёт обработка…")
         return
     if action == "busy":
         await safe_answer(cq, "Подождите, идёт обработка…")
         return
+
+    # все твои проверки owner_id, cooldown и т.п.
+
+    # --- ОТКРЫТЬ выбор для пустого слота ---
+    m = re.match(r"^u:(\d+):gear:choose:([a-z0-9_]+):(\d+)$", cq.data)
+    if m:
+        owner_id = int(m.group(1))
+        slot = m.group(2)
+        page = int(m.group(3))
+        if cq.from_user.id != owner_id:
+            await safe_answer(cq, "Эта панель не твоя")
+            return
+
+        chat_id = cq.message.chat.id
+        u = load_user_state(chat_id, owner_id)
+        inv_candidates, hand_candidate = _candidate_items_for_slot(u, slot, owner_id)
+
+        text = f"Выбери предмет для слота «{slot_display_name(slot)}»:"
+        await schedule_edit(
+            cq.message,
+            text=text,
+            reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate)
+        )
+        await safe_answer(cq, "Ок")
+        return
+
+    # --- НАДЕТЬ из инвентаря в конкретный слот ---
+    m = re.match(r"^u:(\d+):gear:use:([a-z0-9_]+):inv:(\d+):(\d+)$", cq.data)
+    if m:
+        owner_id = int(m.group(1)); slot = m.group(2)
+        inv_idx = int(m.group(3)); page = int(m.group(4))
+        if cq.from_user.id != owner_id:
+            await safe_answer(cq, "Эта панель не твоя")
+            return
+        chat_id = cq.message.chat.id
+        u = load_user_state(chat_id, owner_id)
+
+        ok, msg = equip_from_inventory_to_slot(u, inv_idx, slot, owner_id)
+        if ok:
+            save_user_state(chat_id, owner_id)
+            text = "Экипировка:\n" + _equipment_summary(u)
+            await schedule_edit(cq.message, text=text, reply_markup=kb_equipment(owner_id, u))
+            await safe_answer(cq, msg)
+        else:
+            inv_candidates, hand_candidate = _candidate_items_for_slot(u, slot, owner_id)
+            text = f"Выбери предмет для слота «{slot_display_name(slot)}»:"
+            await schedule_edit(
+                cq.message,
+                text=text,
+                reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate)
+            )
+            await safe_answer(cq, "Не получилось", show_alert=True)
+        return
+
+    # --- НАДЕТЬ «с руки» в конкретный слот ---
+    m = re.match(r"^u:(\d+):gear:use:([a-z0-9_]+):hand:(\d+)$", cq.data)
+    if m:
+        owner_id = int(m.group(1)); slot = m.group(2); page = int(m.group(3))
+        if cq.from_user.id != owner_id:
+            await safe_answer(cq, "Эта панель не твоя")
+            return
+        chat_id = cq.message.chat.id
+        u = load_user_state(chat_id, owner_id)
+
+        ok, msg = equip_from_hand_to_slot(u, slot, owner_id)
+        if ok:
+            save_user_state(chat_id, owner_id)
+            text = "Экипировка:\n" + _equipment_summary(u)
+            await schedule_edit(cq.message, text=text, reply_markup=kb_equipment(owner_id, u))
+            await safe_answer(cq, msg)
+        else:
+            inv_candidates, hand_candidate = _candidate_items_for_slot(u, slot, owner_id)
+            text = f"Выбери предмет для слота «{slot_display_name(slot)}»:"
+            await schedule_edit(
+                cq.message,
+                text=text,
+                reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate)
+            )
+            await safe_answer(cq, "Не получилось", show_alert=True)
+        return
+
+    # дальше идут твои существующие ветки: CLASS / ringup / back / choose / getnew / inv / chest / gear / up ...
 
     # --- CLASS ---
     if action == "class":
@@ -3442,32 +4058,131 @@ async def callbacks(cq: CallbackQuery):
 
     # ---- дальше оставь твои существующие ветки: 'crcat', 'cr', 'st', 'item', 'inv', 'chest', 'gear', 'up' ----
 
-
     if action == "crcat":
-        if u.item and u.item.alive:
-            await safe_answer(cq, "Сначала сохраните текущий предмет в инвентарь или удалите его", show_alert=True)
-            return
-        if not get_player_class(owner_id):
-            await safe_answer(cq, "Сначала выбери класс", show_alert=True)
-            await schedule_edit(
-                cq.message,
-                text="Выбери класс:",
-                reply_markup=kb_class_select(owner_id),
-            )
-            return
-
+        # Разрешаем заход и без установленного класса — можно выбрать «Все классы» или конкретный
         try:
             cat_index = int(parts[3])
         except Exception:
             cat_index = 0
 
+        cats = _category_names()
+        if not (0 <= cat_index < len(cats)):
+            cat_index = 0
+
+        cat_name = cats[cat_index]
+
+        # Если раздел бесклассовый (например, Кольца) — сразу показываем список
+        if cat_name in CLASSLESS_CATEGORIES:
+            code_list = _codes_from_category(cat_name)
+            items = _filter_items_for_class(code_list, None)  # → [(code, name)]
+            await schedule_edit(
+                cq.message,
+                text=f"Раздел: {cat_name}\nВыбери предмет:",
+                reply_markup=kb_create_items_for_class(
+                    owner_id, cat_index, "all", 0, items
+                ),
+            )
+            await safe_answer(cq, "Раздел")
+            return
+
+        # Иначе — экран выбора фильтра по классу
+        pclass = get_player_class(owner_id)
         await safe_answer(cq, "Раздел")
         await schedule_edit(
             cq.message,
-            text="Выбери предмет:",
-            reply_markup=kb_create_category(owner_id, cat_index),
+            text=f"Раздел: {cat_name}\nВыбери, под какой класс показывать предметы:",
+            reply_markup=kb_create_class_gate(owner_id, cat_index, pclass),
         )
         return
+
+
+
+
+    if action == "crlist":
+        # Формат: u:{owner_id}:crlist:{cat_index}:{filter}:{page}
+        # filter: 'mine' | 'all' | 'cls:{code}'
+        try:
+            cat_index = int(parts[3])
+        except Exception:
+            cat_index = 0
+
+        # Разбор filter_key и page (учитываем вариант 'cls:{code}')
+        if len(parts) >= 5 and parts[4] == "cls":
+            # формат: ...:cls:{code}:{page}
+            if len(parts) >= 6:
+                filter_key = f"cls:{parts[5]}"
+                page = int(parts[6]) if len(parts) >= 7 else 0
+            else:
+                filter_key = "all"
+                page = 0
+        else:
+            filter_key = parts[4] if len(parts) >= 5 else "mine"
+            try:
+                page = max(0, int(parts[5])) if len(parts) >= 6 else 0
+            except Exception:
+                page = 0
+
+        cats = _category_names()
+        if not (0 <= cat_index < len(cats)):
+            cat_index = 0
+        cat_name = cats[cat_index]
+
+        # 1) нормализуем список предметов категории в КОДЫ
+        code_list = _codes_from_category(cat_name)  # список кодов
+
+        # 2) определяем фильтр по классу
+        use_cls: str | None = None
+        if filter_key == "mine":
+            use_cls = get_player_class(owner_id)
+            if not use_cls:
+                await safe_answer(cq, "Сначала выбери класс", show_alert=True)
+                await schedule_edit(
+                    cq.message,
+                    text="Выбери класс:",
+                    reply_markup=kb_class_select(owner_id),
+                )
+                return
+        elif filter_key == "all":
+            use_cls = None
+        elif filter_key.startswith("cls:"):
+            cls_code = filter_key.split(":", 1)[1]
+            cls = decode_class_code(cls_code) if 'decode_class_code' in globals() else None
+            if not cls:
+                cls = dict(CLASS_BUTTONS).get(cls_code)
+            use_cls = cls
+
+        # 3) применяем фильтр — на вход подаём КОДЫ
+        items = _filter_items_for_class(code_list, use_cls)  # [(code, name)]
+
+        # 4) пусто? возвращаем ворота фильтра
+        if not items:
+            txt = (
+                f"Раздел: {cat_name}\n"
+                + (f"Фильтр: {use_cls}\n" if use_cls else "Фильтр: все классы\n")
+                + "Нет предметов для выбранного фильтра."
+            )
+            await schedule_edit(
+                cq.message,
+                text=txt,
+                reply_markup=kb_create_class_gate(owner_id, cat_index, get_player_class(owner_id)),
+            )
+            await safe_answer(cq, "Пусто")
+            return
+
+        # 5) показываем список
+        txt = (
+            f"Раздел: {cat_name}\n"
+            + (f"Фильтр: {use_cls}\n" if use_cls else "Фильтр: все классы\n")
+            + "Выбери предмет:"
+        )
+        await schedule_edit(
+            cq.message,
+            text=txt,
+            reply_markup=kb_create_items_for_class(owner_id, cat_index, filter_key, page, items),
+        )
+        await safe_answer(cq, "Список")
+        return
+
 
 
     if action == "cr":
@@ -3477,7 +4192,8 @@ async def callbacks(cq: CallbackQuery):
             "ts", "shield", "bow", "katars", "esword",
             "dhal", "jam", "ifrit", "orb",
             "bs", "chain", "dark_arm","dark_mask","dark_gloves","dark_boots",
-            "gnome_gun","anglahel","arondi","bjam","orb_zef",
+            "gnome_gun","anglahel","arondi","bjam","orb_zef", "baxe","morg","raven_bow","hunt_bow","bcleaver","msword",
+"hblade","pdkatars","jorb","wind_orb","moon_sword","rarki_sword",
             # базовые кольца:
             "r_str","r_agi","r_int","r_cu"
         ):
@@ -3515,6 +4231,19 @@ async def callbacks(cq: CallbackQuery):
         elif mode == "r_agi":  item_name = RING_AGI
         elif mode == "r_int":  item_name = RING_INT
         elif mode == "r_cu":   item_name = RING_COPPER
+        elif mode == "baxe":   item_name = BATTLE_AXE
+        elif mode == "morg":   item_name = MORGLAI
+        elif mode == "raven_bow":    item_name = RAVEN_LONGBOW
+        elif mode == "hunt_bow":     item_name = HUNTER_BOW
+        elif mode == "bcleaver":     item_name = BLOOD_CLEAVER
+        elif mode == "msword":       item_name = MAGE_SWORD
+        elif mode == "hblade":       item_name = HELL_BLADE
+        elif mode == "pdkatars":     item_name = PRIEST_DARK_KATARS
+        elif mode == "jorb":         item_name = JUPITER_ORB
+        elif mode == "wind_orb":     item_name = PIERCING_WIND_ORB
+        elif mode == "moon_sword":   item_name = MOONLIGHT_SWORD
+        elif mode == "rarki_sword":  item_name = RARKI_PRECISION_SWORD
+
         else:
             item_name = HALBERD
 
@@ -3523,7 +4252,9 @@ async def callbacks(cq: CallbackQuery):
             await safe_answer(cq, "Обрабатываю…")
             await set_busy_ui(cq.message, owner_id, name, u)
 
-            u.item = ItemState(name=item_name, level=initial_level_for(item_name), alive=True)
+            base_lvl = initial_level_for(item_name)
+            it = ItemState(name=item_name, level=base_lvl, alive=True)
+
             u.stats.attempts += 1
             save_user_state(chat_id, owner_id)
 
@@ -3908,6 +4639,7 @@ async def callbacks(cq: CallbackQuery):
         await safe_answer(cq, "Неизвестное действие сундука", show_alert=True)
         return
 
+    # ⬇️ вот эта часть должна быть ВНУТРИ функции, а не на уровне файла
     if action == "gear":
         gear_sub = (mode or "")  # "open" | "wear" | "unequip" | "noop"
         if gear_sub == "open":
@@ -4056,6 +4788,7 @@ async def callbacks(cq: CallbackQuery):
                     )
 
                     msg = f"Усиление предмета +{cur} {u.item.name} до +{next_level} {u.item.name} прошло удачно!"
+                    await safe_answer(cq, f"✅ {u.item.name} усилен до +{u.item.level}")
                     if next_level in (7, 8, 9):
                         try:
                             await announce_to_game_chat(
@@ -4091,7 +4824,7 @@ async def callbacks(cq: CallbackQuery):
                         try:
                             await announce_to_game_chat(
                                 cq.message.chat.id,
-                                f"{name} сломал {cur_name} на +{cur_level}",
+                                f"{name} сломал {cur_name}+{cur_level}",
                                 src_topic_id=cq.message.message_thread_id,
                             )
 
