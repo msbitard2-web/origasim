@@ -6,7 +6,6 @@
 from __future__ import annotations
 import os
 import asyncio
-import logging
 import random
 import time
 from dataclasses import dataclass, field
@@ -57,7 +56,6 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from aiogram.types.error_event import ErrorEvent
 from aiogram.types import BotCommandScopeChatMember, BotCommandScopeChat
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 # ---------- логи ----------
 import logging
@@ -74,13 +72,11 @@ def _state_chat(chat_id: int) -> int:
 
 
 # Для наглядности: что в окружении
-import os
 hub_chat = os.getenv("HUB_CHAT_ID")
 hub_topic = os.getenv("HUB_TOPIC_ID")
 log.info("ENV HUB_CHAT_ID=%s HUB_TOPIC_ID=%s", hub_chat, hub_topic)
 log.info("DB_PATH in use: %s", DB_PATH)
 
-from pathlib import Path
 def _ensure_db_dir():
     p = Path(DB_PATH).parent
     p.mkdir(parents=True, exist_ok=True)
@@ -368,19 +364,6 @@ def get_announce_route(src_chat_id: int, *, fallback_topic_id: int | None = None
     finally:
         con.close()
 
-    # 1) иначе смотрим таблицу announce_routes (как было)
-    con = sqlite3.connect(DB_PATH)
-    try:
-        cur = con.cursor()
-        cur.execute("SELECT dst_chat_id, dst_topic_id FROM announce_routes WHERE src_chat_id=?", (int(src_chat_id),))
-        row = cur.fetchone()
-        if row:
-            return int(row[0]), int(row[1] or 0)
-        # 2) фоллбэк — в тот же чат/ту же тему (если была)
-        return int(src_chat_id), int(fallback_topic_id or 0)
-    finally:
-        con.close()
-
 
 async def announce_to_game_chat(src_chat_id: int, text: str, *, src_topic_id: int | None = None):
     if not globals().get("BOT_SINGLETON"):
@@ -512,6 +495,50 @@ PIERCING_WIND_ORB     = "Орб пронзительного ветра"
 MOONLIGHT_SWORD       = "Меч лунного света"
 RARKI_PRECISION_SWORD = "Меч точности Рарки"
 
+# --- NEW ARMORS
+MITHRIL_HEAVY_ARMOR      = "Мифриловый тяжелый доспех"
+MAGIC_IRON_ARMOR         = "Магический железный доспех"
+MAGIC_CHAIN_ARMOR        = "Магический кольчужный доспех"
+MITHRIL_LIGHT_ARMOR      = "Мифриловый легкий доспех"
+VELKEN_ARMOR             = "Доспех Велкена"
+GLORY_ARMOR              = "Доспех славы"
+
+# --- NEW GLOVES
+MITHRIL_GLOVES           = "Мифриловые перчатки"
+STRENGTH_GLOVES          = "Перчатки силы"
+VELKEN_GLOVES            = "Перчатки Велкена"
+
+# --- NEW BOOTS
+MITHRIL_BOOTS            = "Мифриловые сапоги"
+VELKEN_BOOTS             = "Сапоги Велкена"
+
+# --- NEW HELMETS
+MITHRIL_HELMET           = "Мифриловый шлем"
+VELKEN_MASK              = "Маска Велкена"
+
+# --- NEW GEAR (shields / bracelets)
+GUARDIAN_TOWER_SHIELD    = "Большой щит стража"
+BONE_SHIELD              = "Костяной щит"
+REFLECTION_SHIELD        = "Щит отражения"
+ASSASSIN_BRACELET        = "Браслет убийцы"
+GUARDIAN_BRACELET        = "Браслет хранителя"
+
+# --- NEW CLOAKS
+SOUL_WINGS               = "Крылья души"
+CLOAK_OF_PROTECTION      = "Плащ защиты"
+
+# --- сундуковые уникальные предметы ---
+KRIS                = "Крис"
+JUSTICE_SWORD       = "Меч правосудия"
+PRIEST_SCEPTER      = "Скипетр жреца"
+COMPOSITE_BOW       = "Композитный лук"
+WATER_ORB           = "Орб воды"
+
+IFRIT_ARMOR_H       = "Доспех Ифрита"                    # рыцарь, доспехи
+IFRIT_ARMOR_A       = "Доспех энергии Ифрита"            # ассасин, доспехи
+IFRIT_ARMOR_L       = "Легкий доспех Ифрита"             # рейнджер/маг/призыватель, доспехи
+
+
 
 # --- сундуки/ключи (стэкаемые) ---
 GOLDEN_CHEST = "Золотой сундук"
@@ -616,7 +643,7 @@ EQUIP_CONFIG = {
      ORB_SUMMONER: {
          "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:25, 7:20, 8:16, 9:14},
          "blessed": {1:100, 2:100, 3:100, 4:50, 5:50, 6:33, 7:25, 8:20, 9:16},
-    },
+     },
 
      BROAD_SWORD: {
          "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:33, 7:20, 8:16, 9:14},
@@ -626,7 +653,7 @@ EQUIP_CONFIG = {
      CHAIN_ARMOR: {
          "normal":  {1:100, 2:50, 3:33, 4:33, 5:33, 6:25, 7:25, 8:20, 9:16},
          "blessed": {1:100, 2:100, 3:50, 4:50, 5:50, 6:33, 7:33, 8:25, 9:20},
-     },
+    },
 
     DARK_ARMOR: {
         "normal":  {1:100, 2:100, 3:100, 4:50, 5:33, 6:33, 7:25, 8:20, 9:16},
@@ -735,6 +762,128 @@ EQUIP_CONFIG.update({
     },
 })
 
+EQUIP_CONFIG.update({
+    MITHRIL_HEAVY_ARMOR: {
+        "normal":  {1:100, 2:33, 3:25, 4:20, 5:16, 6:14, 7:12, 8:12, 9:10},
+        "blessed": {1:100, 2:50, 3:33, 4:25, 5:20, 6:16, 7:14, 8:14, 9:11},
+    },
+    MAGIC_IRON_ARMOR: {
+        "normal":  {1:100, 2:50, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+        "blessed": {1:100, 2:100,3:50, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+    },
+    MAGIC_CHAIN_ARMOR: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:25, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100,3:50, 4:50, 5:33, 6:33, 7:25, 8:20, 9:16},
+    },
+    MITHRIL_LIGHT_ARMOR: {
+        "normal":  {1:100, 2:33, 3:25, 4:20, 5:16, 6:14, 7:12, 8:11, 9:10},
+        "blessed": {1:100, 2:50, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+    },
+    VELKEN_ARMOR: {
+        "normal":  {1:100, 2:100,3:100,4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100,3:100,4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    GLORY_ARMOR: {
+        "normal":  {1:100, 2:100,3:100,4:50, 5:33, 6:33, 7:25, 8:20, 9:16},
+        "blessed": {1:100, 2:100,3:100,4:100,5:50, 6:50, 7:33, 8:25, 9:20},
+    },
+    MITHRIL_GLOVES: {
+        "normal":  {1:100, 2:33, 3:25, 4:20, 5:16, 6:14, 7:12, 8:11, 9:10},
+        "blessed": {1:100, 2:50, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+    },
+    STRENGTH_GLOVES: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100,3:50, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    VELKEN_GLOVES: {
+        "normal":  {1:100, 2:100,3:100,4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100,3:100,4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    MITHRIL_BOOTS: {
+        "normal":  {1:100, 2:33, 3:25, 4:20, 5:16, 6:14, 7:12, 8:11, 9:10},
+        "blessed": {1:100, 2:50, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+    },
+    VELKEN_BOOTS: {
+        "normal":  {1:100, 2:100,3:100,4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100,3:100,4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    MITHRIL_HELMET: {
+        "normal":  {1:100, 2:33, 3:25, 4:20, 5:16, 6:14, 7:12, 8:11, 9:10},
+        "blessed": {1:100, 2:50, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+    },
+    VELKEN_MASK: {
+        "normal":  {1:100, 2:100,3:100,4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100,3:100,4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    GUARDIAN_TOWER_SHIELD: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100,3:50, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    BONE_SHIELD: {
+        "normal":  {1:100, 2:100,3:100,4:33, 5:20, 6:14, 7:11, 8:9,  9:7},
+        "blessed": {1:100, 2:100,3:100,4:50, 5:25, 6:16, 7:12, 8:10, 9:8},
+    },
+    REFLECTION_SHIELD: {
+        "normal":  {1:100, 2:33, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+        "blessed": {1:100, 2:50, 3:50, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+    },
+    ASSASSIN_BRACELET: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:25, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100,3:50, 4:50, 5:33, 6:33, 7:25, 8:20, 9:16},
+    },
+    GUARDIAN_BRACELET: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:25, 6:25, 7:20, 8:16, 9:14},
+        "blessed": {1:100, 2:100,3:50, 4:50, 5:33, 6:33, 7:25, 8:20, 9:16},
+    },
+    SOUL_WINGS: {
+        "normal":  {1:100, 2:50, 3:33, 4:33, 5:33, 6:25, 7:25, 8:20, 9:20},
+        "blessed": {1:100, 2:100,3:50, 4:50, 5:50, 6:33, 7:33, 8:25, 9:25},
+    },
+    CLOAK_OF_PROTECTION: {
+        "normal":  {1:50,  2:33, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+        "blessed": {1:100, 2:50, 3:50, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+    },
+})
+
+EQUIP_CONFIG.update({
+    # --- сундуковые уникальное оружие ---
+    KRIS: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:14, 8:11, 9:10},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:16, 8:12, 9:11},
+    },
+    JUSTICE_SWORD: {
+        "normal":  {1:100, 2:100, 3:100, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+        "blessed": {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+    },
+    PRIEST_SCEPTER: {
+        "normal":  {1:100, 2:100, 3:100, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+        "blessed": {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+    },
+    COMPOSITE_BOW: {
+        "normal":  {1:100, 2:100, 3:100, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+        "blessed": {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+    },
+    WATER_ORB: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:20, 6:16, 7:12, 8:11, 9:9},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:25, 6:20, 7:14, 8:12, 9:10},
+    },
+
+    # --- сундуковые уникальные доспехи ---
+    IFRIT_ARMOR_H: {
+        "normal":  {1:100, 2:33, 3:25, 4:20, 5:16, 6:14, 7:12, 8:11, 9:10},
+        "blessed": {1:100, 2:50, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+    },
+    IFRIT_ARMOR_A: {
+        "normal":  {1:100, 2:100, 3:100, 4:33, 5:25, 6:20, 7:16, 8:14, 9:12},
+        "blessed": {1:100, 2:100, 3:100, 4:50, 5:33, 6:25, 7:20, 8:16, 9:14},
+    },
+    IFRIT_ARMOR_L: {
+        "normal":  {1:100, 2:33, 3:25, 4:20, 5:16, 6:14, 7:12, 8:11, 9:10},
+        "blessed": {1:100, 2:50, 3:33, 4:25, 5:20, 6:16, 7:14, 8:12, 9:11},
+    },
+})
+
+
 
 # из какого в какое и шанс, %
 RING_UPGRADES = {
@@ -754,7 +903,7 @@ RING_UPGRADES = {
     RING_BRONZE:     (RING_ANTIPARAL,    10),
     RING_ANTIPARAL:  (RING_BRAVERY,      10),
     RING_BRAVERY:    (RING_DESTRUCTION,   6),
-    RING_DESTRUCTION:(RING_RAGE,          3),
+    RING_DESTRUCTION: (RING_RAGE,          3),
 }
 
 # Кольца, про которые шлём уведомления при апе/поломке
@@ -777,52 +926,70 @@ CHEST_TIER_WEIGHTS = {
 # Списки наград по рангам
 CHEST_REWARDS = {
     "common": [
-        ("equip", RING_BRONZE,        0),
-        ("stack", RING_SCROLL,        1),
-        ("equip", DARK_ARMOR,         6),
-        ("equip", DARK_BOOTS,         6),
-        ("equip", DARK_GLOVES,        6),
-        ("equip", DARK_MASK,          6),
+        ("stack", GOLDEN_KEY,   1),
+        ("stack", GOLDEN_CHEST, 1),
+        ("stack", RING_SCROLL,  1),
+        ("equip", RING_BRONZE,  0),             # Кольца без «+»
+        ("equip", RING_ANTIPARAL, 0),
     ],
+
     "uncommon": [
-        ("stack", RING_SCROLL,        3),
-        ("equip", RING_ANTIPARAL,     0),
-        ("equip", RING_STR_GLOW,      0),
-        ("equip", RING_AGI_GLOW,      0),
-        ("equip", RING_INT_GLOW,      0),
-        ("equip", DARK_ARMOR,         7),
-        ("equip", DARK_BOOTS,         7),
-        ("equip", DARK_MASK,          7),
-        ("equip", DARK_GLOVES,        7),
+        ("stack", GOLDEN_KEY,   2),
+        ("stack", GOLDEN_CHEST, 2),
+        ("equip", HELMET,   4),  # Стальной шлем +4
+        ("equip", GLOVES,   4),  # Стальные перчатки +4
+        ("equip", BOOTS,    4),  # Стальные сапоги +4
+        ("equip", WINGS,    4),  # Крылья жизни +4
+        ("equip", SOUL_WINGS, 4),# Крылья души +4
+        ("equip", CLOAK_OF_PROTECTION, 3),  # Плащ защиты +3
+        ("equip", GUARDIAN_BRACELET, 4),    # Браслет хранителя +4
+        ("equip", ASSASSIN_BRACELET, 4),    # Браслет убийцы +4
+        ("stack", RING_SCROLL,  5),
     ],
+
     "rare": [
-        ("stack", GOLDEN_KEY,         5),
-        ("stack", GOLDEN_CHEST,       5),
-        ("stack", RING_SCROLL,        5),
-        ("equip", GNOME_GUN,          6),
-        ("equip", ORB_ZEPHYROS,       6),
-        ("equip", BLOOD_JAMADHARS,    6),
-        ("equip", ARONDI,             6),
-        ("equip", ANGLAHEL,           6),
+        ("stack", RING_SCROLL,  10),
+        ("stack", GOLDEN_KEY,   3),
+        ("stack", GOLDEN_CHEST, 3),
+        ("equip", HELMET,   5),
+        ("equip", GLOVES,   5),
+        ("equip", BOOTS,    5),
+        ("equip", RING_ANTIPARAL, 0),
+        ("equip", RING_STR_GLOW,  0),
+        ("equip", RING_AGI_GLOW,  0),
+        ("equip", RING_INT_GLOW,  0),
+        ("equip", WINGS,    5),
+        ("equip", SOUL_WINGS, 5),
+        ("equip", CLOAK_OF_PROTECTION, 4),
+        ("equip", GUARDIAN_BRACELET, 5),
+        ("equip", ASSASSIN_BRACELET, 5),
     ],
+
     "epic": [
-        ("stack", RING_SCROLL,       10),
-        ("stack", GOLDEN_KEY,        10),
-        ("stack", GOLDEN_CHEST,      10),
-        ("equip", RING_STR_SHINY,     0),
-        ("equip", RING_AGI_SHINY,     0),
-        ("equip", RING_INT_SHINY,     0),
-        ("equip", RING_BRAVERY,       0),
-        ("equip", GNOME_GUN,          7),
-        ("equip", ARONDI,             7),
-        ("equip", ANGLAHEL,           7),
-        ("equip", BLOOD_JAMADHARS,    7),
-        ("equip", ORB_ZEPHYROS,       7),
+        ("equip", HELMET,   6),
+        ("equip", BOOTS,    6),
+        ("equip", GLOVES,   6),
+
+        # УНИКАЛЬНОЕ ОРУЖИЕ — только из сундука, выдаём с минимального + (см. CHEST_UNIQUE_MIN_LVL)
+        ("equip", KRIS,            0),
+        ("equip", JUSTICE_SWORD,   0),
+        ("equip", PRIEST_SCEPTER,  0),
+        ("equip", COMPOSITE_BOW,   0),
+        ("equip", WATER_ORB,       0),
+
+        ("equip", RING_BRAVERY,    0),
+        ("equip", WINGS,           6),
+        ("equip", SOUL_WINGS,      6),
+        ("equip", CLOAK_OF_PROTECTION, 5),
+        ("equip", GUARDIAN_BRACELET, 6),
+        ("equip", ASSASSIN_BRACELET, 6),
     ],
+
     "legendary": [
-        ("stack", GOLDEN_KEY,        50),
-        ("stack", GOLDEN_CHEST,      50),
-        ("stack", RING_SCROLL,       50),
+        # Сундуковые бронекомплекты Ифрита
+        ("equip", IFRIT_ARMOR_H, 0),  # рыцарь, +1
+        ("equip", IFRIT_ARMOR_A, 0),  # ассасин, +3
+        ("equip", IFRIT_ARMOR_L, 0),  # рейнджер/маг/призыватель, +1
     ],
 }
 
@@ -830,19 +997,19 @@ KEY_DROP_PCT   = float(os.getenv("KEY_DROP_PCT", "2.5"))
 CHEST_DROP_PCT = float(os.getenv("CHEST_DROP_PCT", "2.5"))
 
 CATEGORIES = {
-    "Оружия": [
+    "Оружие": [
         HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
         BROAD_SWORD, GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS,
         BATTLE_AXE, MORGLAI, RAVEN_LONGBOW, HUNTER_BOW, BLOOD_CLEAVER, MAGE_SWORD,
         HELL_BLADE, PRIEST_DARK_KATARS, JUPITER_ORB, PIERCING_WIND_ORB,
         MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
     ],
-    "Доспехи":     [ARMOR, CHAIN_ARMOR, DARK_ARMOR],
-    "Снаряжение":  [SHIELD],
-    "Плащи":       [WINGS],
-    "Шлемы":       [HELMET, DARK_MASK],
-    "Сапоги":      [BOOTS, DARK_BOOTS],
-    "Перчатки":    [GLOVES, DARK_GLOVES],
+    "Доспехи":     [ARMOR, CHAIN_ARMOR, DARK_ARMOR, MITHRIL_HEAVY_ARMOR, MAGIC_IRON_ARMOR, MAGIC_CHAIN_ARMOR, MITHRIL_LIGHT_ARMOR, VELKEN_ARMOR, GLORY_ARMOR],
+    "Снаряжение":  [SHIELD, GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD, ASSASSIN_BRACELET, GUARDIAN_BRACELET],
+    "Плащи":       [WINGS, SOUL_WINGS, CLOAK_OF_PROTECTION],
+    "Шлемы":       [HELMET, DARK_MASK, MITHRIL_HELMET, VELKEN_MASK],
+    "Сапоги":      [BOOTS, DARK_BOOTS, MITHRIL_BOOTS, VELKEN_BOOTS],
+    "Перчатки":    [GLOVES, DARK_GLOVES, MITHRIL_GLOVES, STRENGTH_GLOVES, VELKEN_GLOVES],
     "Кольца": [
         RING_STR, RING_STR_GLOW, RING_STR_SHINY, RING_STR_HIGH,
         RING_AGI, RING_AGI_GLOW, RING_AGI_SHINY, RING_AGI_HIGH,
@@ -852,6 +1019,20 @@ CATEGORIES = {
     ],
 }
 
+CATEGORY_ORDER = list(CATEGORIES.keys())
+CATEGORY_BY_ITEM: Dict[str, str] = {item: cat for cat, items in CATEGORIES.items() for item in items}
+
+CATEGORY_BY_ITEM.update({
+    KRIS: "Оружие",
+    JUSTICE_SWORD: "Оружие",
+    PRIEST_SCEPTER: "Оружие",
+    COMPOSITE_BOW: "Оружие",
+    WATER_ORB: "Оружие",
+
+    IFRIT_ARMOR_H: "Доспехи",
+    IFRIT_ARMOR_A: "Доспехи",
+    IFRIT_ARMOR_L: "Доспехи",
+})
 
 
 # --- классы игроков ---
@@ -868,6 +1049,8 @@ ALL_ITEMS = set()
 for _lst in CATEGORIES.values():
     ALL_ITEMS.update(_lst)
 ALL_ITEMS.update({DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD})
+ALL_ITEMS.update({KRIS, JUSTICE_SWORD, PRIEST_SCEPTER, COMPOSITE_BOW, WATER_ORB,
+                  IFRIT_ARMOR_H, IFRIT_ARMOR_A, IFRIT_ARMOR_L})
 
 # Пока всем можно все — оставим как дефолт.
 # Когда пришлёшь ограничения, заполним тут по классам.
@@ -918,6 +1101,57 @@ CLASS_ALLOWED[CLASS_ASSASSIN].update({
 CLASS_ALLOWED[CLASS_SUMMONER].update({
     JUPITER_ORB, PIERCING_WIND_ORB, MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
 })
+
+# подсказка: ALL_CLASSES = {CLASS_KNIGHT, CLASS_RANGER, CLASS_MAGE, CLASS_ASSASSIN, CLASS_SUMMONER}
+
+CLASS_ALLOWED[CLASS_KNIGHT] |= {
+    MITHRIL_HEAVY_ARMOR, MAGIC_IRON_ARMOR, MAGIC_CHAIN_ARMOR,
+    MITHRIL_GLOVES, MITHRIL_BOOTS, MITHRIL_HELMET,
+    GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD,
+    STRENGTH_GLOVES,
+    SOUL_WINGS, CLOAK_OF_PROTECTION,
+}
+
+CLASS_ALLOWED[CLASS_RANGER] |= {
+    MAGIC_CHAIN_ARMOR, MITHRIL_LIGHT_ARMOR,
+    MITHRIL_GLOVES, MITHRIL_BOOTS, MITHRIL_HELMET,
+    GUARDIAN_TOWER_SHIELD, REFLECTION_SHIELD,
+    STRENGTH_GLOVES,
+    SOUL_WINGS, CLOAK_OF_PROTECTION,
+}
+
+CLASS_ALLOWED[CLASS_MAGE] |= {
+    MAGIC_CHAIN_ARMOR, MITHRIL_LIGHT_ARMOR,
+    MITHRIL_GLOVES, MITHRIL_BOOTS, MITHRIL_HELMET,
+    GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD,
+    STRENGTH_GLOVES,
+    SOUL_WINGS, CLOAK_OF_PROTECTION,
+}
+
+CLASS_ALLOWED[CLASS_SUMMONER] |= {
+    MAGIC_CHAIN_ARMOR, MITHRIL_LIGHT_ARMOR,
+    MITHRIL_GLOVES, MITHRIL_BOOTS, MITHRIL_HELMET,
+    GUARDIAN_TOWER_SHIELD, REFLECTION_SHIELD,
+    STRENGTH_GLOVES,
+    SOUL_WINGS, CLOAK_OF_PROTECTION,
+}
+
+CLASS_ALLOWED[CLASS_ASSASSIN] |= {
+    VELKEN_ARMOR, GLORY_ARMOR,
+    VELKEN_GLOVES, VELKEN_BOOTS, VELKEN_MASK,
+    ASSASSIN_BRACELET, GUARDIAN_BRACELET,
+    # из общих:
+    STRENGTH_GLOVES, SOUL_WINGS, CLOAK_OF_PROTECTION,
+}
+
+# сундуковые уникальные предметы: кто может их НОСИТЬ
+CLASS_ALLOWED[CLASS_ASSASSIN] |= {KRIS, IFRIT_ARMOR_A}
+CLASS_ALLOWED[CLASS_KNIGHT]  |= {JUSTICE_SWORD, IFRIT_ARMOR_H}
+CLASS_ALLOWED[CLASS_MAGE]    |= {PRIEST_SCEPTER, IFRIT_ARMOR_L}
+CLASS_ALLOWED[CLASS_RANGER]  |= {COMPOSITE_BOW, IFRIT_ARMOR_L}
+CLASS_ALLOWED[CLASS_SUMMONER]|= {WATER_ORB, IFRIT_ARMOR_L}
+
+
 
 CLASSLESS_CATEGORIES = {"Кольца"}
 
@@ -1015,7 +1249,8 @@ def _is_weapon(name: str) -> bool:
     return slot_for_item(name) == SLOT_WEAPON
 
 def _is_cloak(name: str) -> bool:
-    return name == WINGS
+    return name in {WINGS, SOUL_WINGS, CLOAK_OF_PROTECTION}
+
 
 def _is_armorish(name: str) -> bool:
     return slot_for_item(name) in {SLOT_ARMOR, SLOT_HELMET, SLOT_GLOVES, SLOT_BOOTS, SLOT_GEAR}
@@ -1207,11 +1442,22 @@ def _is_ring(name: str) -> bool:
     }
 
 def is_item_allowed_for_class(class_name: Optional[str], item_name: str) -> bool:
+    # Без выбранного класса показываем всё
+    if not class_name:
+        return True
+    # Кольца и прочие бесклассовые категории — всегда доступны
     if _is_ring(item_name):
-        return True                     # <-- кольца можно всем
-    if not class_name or class_name not in CLASS_ALLOWED:
-        return False
-    return item_name in CLASS_ALLOWED[class_name]
+        return True
+    cat = CATEGORY_BY_ITEM.get(item_name)
+    if cat in CLASSLESS_CATEGORIES:
+        return True
+
+    # Основная проверка по CLASS_ALLOWED
+    allowed = CLASS_ALLOWED.get(class_name)
+    if allowed is None:
+        # неизвестный класс — ничего не скрываем
+        return True
+    return item_name in allowed
 
 
 # --- слоты экипировки ---
@@ -1246,6 +1492,7 @@ SLOT_LABELS = {
 def slot_display_name(slot: str) -> str:
     return SLOT_LABELS.get(slot, slot)
 
+SLOT_RING = "ring"  # внутренняя метка "тип — кольцо", НЕ реальный слот
 
 # маппинг имени предмета к слоту
 def slot_for_item(item_name: str) -> Optional[str]:
@@ -1254,7 +1501,7 @@ def slot_for_item(item_name: str) -> Optional[str]:
         HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
         DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD,
         GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS,
-        BROAD_SWORD,  # <-- добавлено
+        BROAD_SWORD,
         # NEW:
         BATTLE_AXE, MORGLAI, RAVEN_LONGBOW, HUNTER_BOW, BLOOD_CLEAVER, MAGE_SWORD,
         HELL_BLADE, PRIEST_DARK_KATARS, JUPITER_ORB, PIERCING_WIND_ORB,
@@ -1262,28 +1509,33 @@ def slot_for_item(item_name: str) -> Optional[str]:
     }:
         return SLOT_WEAPON
 
-    # Шлемы
-    if item_name in {HELMET, DARK_MASK}:
-        return SLOT_HELMET
+    # Доспехи
+    if item_name in {
+        ARMOR, DARK_ARMOR, CHAIN_ARMOR,
+        MITHRIL_HEAVY_ARMOR, MAGIC_IRON_ARMOR, MAGIC_CHAIN_ARMOR,
+        MITHRIL_LIGHT_ARMOR, VELKEN_ARMOR, GLORY_ARMOR,
+    }:
+        return SLOT_ARMOR
 
     # Перчатки
-    if item_name in {GLOVES, DARK_GLOVES}:
+    if item_name in {GLOVES, DARK_GLOVES, MITHRIL_GLOVES, STRENGTH_GLOVES, VELKEN_GLOVES}:
         return SLOT_GLOVES
 
     # Сапоги
-    if item_name in {BOOTS, DARK_BOOTS}:
+    if item_name in {BOOTS, DARK_BOOTS, MITHRIL_BOOTS, VELKEN_BOOTS}:
         return SLOT_BOOTS
 
+    # Шлемы
+    if item_name in {HELMET, DARK_MASK, MITHRIL_HELMET, VELKEN_MASK}:
+        return SLOT_HELMET
+
     # Плащи
-    if item_name in {WINGS}:
+    if item_name in {WINGS, SOUL_WINGS, CLOAK_OF_PROTECTION}:
         return SLOT_CLOAK
 
-    # Доспехи
-    if item_name in {ARMOR, DARK_ARMOR, CHAIN_ARMOR}:  # <-- добавлено CHAIN_ARMOR
-        return SLOT_ARMOR
-
-    # Снаряжение
-    if item_name in {SHIELD}:
+    # Снаряжение (щит/браслеты)
+    if item_name in {SHIELD, GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD,
+                     ASSASSIN_BRACELET, GUARDIAN_BRACELET}:
         return SLOT_GEAR
 
     if item_name in {
@@ -1293,7 +1545,15 @@ def slot_for_item(item_name: str) -> Optional[str]:
         RING_COPPER, RING_BRONZE, RING_ANTIPARAL, RING_BRAVERY,
         RING_DESTRUCTION, RING_RAGE
     }:
-        return "ring"
+        return SLOT_RING
+
+    # Сундуковые уникалки (оружие)
+    if item_name in (KRIS, JUSTICE_SWORD, PRIEST_SCEPTER, COMPOSITE_BOW, WATER_ORB):
+        return SLOT_WEAPON
+
+    # Сундуковые уникалки (доспехи)
+    if item_name in (IFRIT_ARMOR_H, IFRIT_ARMOR_A, IFRIT_ARMOR_L):
+        return SLOT_ARMOR
 
     return None
 
@@ -1353,10 +1613,42 @@ CODE_TO_ITEM = {
     "wind_orb": PIERCING_WIND_ORB,
     "moon_sword": MOONLIGHT_SWORD,
     "rarki_sword": RARKI_PRECISION_SWORD,
+    # armors
+    "mith_heavy":     MITHRIL_HEAVY_ARMOR,
+    "magic_iron":     MAGIC_IRON_ARMOR,
+    "magic_chain":    MAGIC_CHAIN_ARMOR,
+    "mith_light":     MITHRIL_LIGHT_ARMOR,
+    "velken_arm":     VELKEN_ARMOR,
+    "glory_arm":      GLORY_ARMOR,
+
+    # gloves
+    "mith_gloves":    MITHRIL_GLOVES,
+    "str_gloves":     STRENGTH_GLOVES,
+    "velken_gloves":  VELKEN_GLOVES,
+
+    # boots
+    "mith_boots":     MITHRIL_BOOTS,
+    "velken_boots":   VELKEN_BOOTS,
+
+    # helmets
+    "mith_helm":      MITHRIL_HELMET,
+    "velken_mask":    VELKEN_MASK,
+
+    # gear
+    "guard_tshield":  GUARDIAN_TOWER_SHIELD,
+    "bone_shield":    BONE_SHIELD,
+    "reflect_sh":     REFLECTION_SHIELD,
+    "ass_brace":      ASSASSIN_BRACELET,
+    "guard_brace":    GUARDIAN_BRACELET,
+
+    # cloaks
+    "soul_wings":     SOUL_WINGS,
+    "cloak_protect":  CLOAK_OF_PROTECTION,
+
 }
 
 # --- helper: нормализуем категорию в список КОДОВ ---
-ITEM_TO_CODE = {v: k for k, v in CODE_TO_ITEM.items()}  # инверсия
+ITEM_TO_CODE = {v: k for k, v in CODE_TO_ITEM.items()}
 
 def code_for_item(name: str) -> str:
     return ITEM_TO_CODE.get(name, "x")
@@ -1369,28 +1661,6 @@ def _codes_from_category(cat_name: str) -> list[str]:
         if code in CODE_TO_ITEM:
             out.append(code)
     return out
-
-# ----- Категории → список кодов предметов (как просили: разнести по разделам) -----
-# Порядок соответствует списку в /help: Оружия, Доспехи, Снаряжение, Плащи, Шлемы, Сапоги, Перчатки
-# вместо переопределения CATEGORIES
-CATEGORIES_CODES: dict[str, list[str]] = {
-    "Оружия": [
-        "ts","bow","katars","esword","dhal","jam","ifrit","orb","bs",
-        "gnome_gun","anglahel","arondi","bjam","orb_zef",
-        "baxe","morg","raven_bow","hunt_bow","bcleaver","msword","hblade",
-        "pdkatars","jorb","wind_orb","moon_sword","rarki_sword","h",
-    ],
-    "Доспехи": ["a","chain","dark_arm"],
-    "Снаряжение": ["shield"],
-    "Плащи": ["w"],
-    "Шлемы": ["helmet","dark_mask"],
-    "Сапоги": ["boots","dark_boots"],
-    "Перчатки": ["gloves","dark_gloves"],
-    "Кольца": ["r_str","r_agi","r_int","r_cu"],
-}
-CATEGORY_ORDER = list(CATEGORIES_CODES.keys())
-
-
 
 def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
     table = EQUIP_CONFIG.get(item_name, {}).get(mode, {})
@@ -1411,8 +1681,60 @@ ASSASSIN_L4 = {
     # если есть ассасинский специфический сет/броня — добавь сюда по имени
 }
 
+# Жёсткие оверрайды стартового уровня
+INITIAL_PLUS_OVERRIDES = {
+    # armors
+    MITHRIL_HEAVY_ARMOR: 1,
+    MAGIC_IRON_ARMOR: 2,
+    MAGIC_CHAIN_ARMOR: 2,
+    MITHRIL_LIGHT_ARMOR: 1,
+    VELKEN_ARMOR: 3,
+    GLORY_ARMOR: 4,
+
+    # gloves
+    MITHRIL_GLOVES: 1,
+    STRENGTH_GLOVES: 2,
+    VELKEN_GLOVES: 3,
+
+    # boots
+    MITHRIL_BOOTS: 1,
+    VELKEN_BOOTS: 3,
+
+    # helmets
+    MITHRIL_HELMET: 1,
+    VELKEN_MASK: 3,
+
+    # gear
+    GUARDIAN_TOWER_SHIELD: 2,
+    BONE_SHIELD: 3,
+    REFLECTION_SHIELD: 1,
+    ASSASSIN_BRACELET: 2,
+    GUARDIAN_BRACELET: 2,
+
+    # cloaks
+    SOUL_WINGS: 2,
+    CLOAK_OF_PROTECTION: 1,
+}
+
+# «с какого улучшения доступен» — сундук будет выдавать РОВНО такой уровень
+CHEST_UNIQUE_MIN_LVL = {
+    KRIS: 3,
+    JUSTICE_SWORD: 3,
+    PRIEST_SCEPTER: 3,
+    COMPOSITE_BOW: 3,
+    WATER_ORB: 3,
+    IFRIT_ARMOR_H: 1,
+    IFRIT_ARMOR_A: 3,
+    IFRIT_ARMOR_L: 1,
+}
+
+
+
 # ОСТАВИТЬ эту версию (раняя, без пробелов перед +)
 def _initial_plus_for_template(name: str) -> int:
+    # сначала проверяем явные оверрайды
+    if name in INITIAL_PLUS_OVERRIDES:
+        return INITIAL_PLUS_OVERRIDES[name]
     if _is_ring(name): return 0
     if _is_weapon(name): return 3
     if name in {DARK_ARMOR, DARK_MASK, DARK_GLOVES, DARK_BOOTS}: return 4
@@ -1433,8 +1755,6 @@ def _label_with_base_plus(item_name: str) -> str:
         return item_name
     bp = _base_plus_for(item_name)
     return f"{item_name}+{bp}" if bp > 0 else item_name
-
-
 
 
 # ---------- никнеймы игроков ----------
@@ -1500,7 +1820,7 @@ def set_nickname(chat_id: int, user_id: int, nickname: str) -> Optional[str]:
     try:
         cur = con.cursor()
         now = int(time.time())
-         # глобальная замена ника
+        # глобальная замена ника
         try:
             cur.execute("""
                 INSERT INTO players_global(user_id, nickname, created_ts, last_seen_ts)
@@ -1578,11 +1898,15 @@ def _weighted_choice(weights: Dict[str, int]) -> str:
     total = sum(weights.values())
     r = random.uniform(0, total)
     cum = 0.0
+    last_k = None
     for k, w in weights.items():
+        last_k = k
         cum += w
         if r <= cum:
             return k
-    return next(reversed(weights))  # страховка
+    # страховка: вернуть последний просмотренный ключ
+    return last_k
+
 
 def _award_text(kind: str, name: str, val: int) -> str:
     if kind == "equip":
@@ -1595,10 +1919,15 @@ def _award_text(kind: str, name: str, val: int) -> str:
 
 def _give_reward(u: UserState, kind: str, name: str, val: int) -> str:
     if kind == "equip":
+        # уровень предмета: берём val, но для сундуковых уникалок применяем минимальный
+        lvl = int(val)
+        if lvl == 0 and name in CHEST_UNIQUE_MIN_LVL:
+            lvl = CHEST_UNIQUE_MIN_LVL[name]
+
         if len(u.inventory) >= u.inv_capacity:
-            return f"{_award_text(kind, name, val)} (не поместилось: инвентарь полон)"
-        u.inventory.append(ItemState(name=name, level=val, alive=True))
-        return _award_text(kind, name, val)
+            return f"{_award_text(kind, name, lvl)} (не поместилось: инвентарь полон)"
+        u.inventory.append(ItemState(name=name, level=lvl, alive=True))
+        return _award_text(kind, name, lvl)
     else:
         u.stacks[name] = u.stacks.get(name, 0) + int(val)
         return _award_text(kind, name, val)
@@ -2094,32 +2423,6 @@ def _count_players_all() -> int:
     finally:
         con.close()
 
-# --- PATCH: helpers to remember last template/category and initial + ---
-def _safe_set_last_template(u, template_name: str):
-    if not template_name:
-        return
-    u.last_item_template = template_name
-    # если у тебя есть словарь с шаблонами, вытащи категорию безопасно
-    try:
-        tmpl = ITEMS.get(template_name) or TEMPLATES.get(template_name)  # подставь свой словарь
-        if tmpl and "category" in tmpl:
-            u.last_item_category = tmpl["category"]
-    except Exception:
-        pass
-
-        if cat == "оружие":
-            return 3
-        # «тёмные» части экипировки
-        if any(x in name for x in ("доспех тьмы", "маска тьмы", "перчатки тьмы", "сапоги тьмы")):
-            return 4
-        # общий дефолт: доспехи и прочее – +2
-        if cat in ("доспехи", "шлемы", "перчатки", "сапоги", "аксессуары", "щит"):
-            return 2
-    except Exception:
-        pass
-    return 0
-
-
 # ---------- анти-дубли для сообщений ----------
 MSG_CACHE: Dict[Tuple[int, int], Tuple[str, Tuple]] = {}
 
@@ -2355,11 +2658,11 @@ def kb_create_items_for_class(
         rows.append([InlineKeyboardButton(text=label, callback_data=f"u:{owner_id}:cr:{code}")])
 
     # навигация
-    total_pages = max(0, (len(items_sorted) - 1) // CREATE_PAGE_SIZE)
+    max_page_index = max(0, (len(items_sorted) - 1) // CREATE_PAGE_SIZE)
     nav: list[InlineKeyboardButton] = []
     if page > 0:
         nav.append(InlineKeyboardButton(text="« Назад", callback_data=f"u:{owner_id}:crlist:{cat_index}:{filter_key}:{page-1}"))
-    if page < total_pages:
+    if page < max_page_index:
         nav.append(InlineKeyboardButton(text="Вперёд »", callback_data=f"u:{owner_id}:crlist:{cat_index}:{filter_key}:{page+1}"))
     if nav:
         rows.append(nav)
@@ -2374,144 +2677,30 @@ def kb_create_items_for_class(
 
 
 def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
-    cats = list(CATEGORIES.keys())
+    cats = list(CATEGORY_ORDER)
     cat_index = max(0, min(cat_index, len(cats) - 1))
     cat_name = cats[cat_index]
 
-    # показываем только базовые кольца (без грейдов)
-    items = BASIC_RINGS if cat_name == "Кольца" else [CODE_TO_ITEM[c] for c in CATEGORIES[cat_name]]
-
-    def code_for(name: str) -> str:
-        if name == HALBERD:          return "h"
-        if name == ARMOR:            return "a"
-        if name == WINGS:            return "w"
-        if name == HELMET:           return "helmet"
-        if name == BOOTS:            return "boots"
-        if name == GLOVES:           return "gloves"
-        if name == TWO_HANDED_SWORD: return "ts"
-        if name == SHIELD:           return "shield"
-        if name == ELF_BOW:          return "bow"
-        if name == HELL_KATARS:      return "katars"
-        if name == ELF_SWORD:        return "esword"
-        if name == DAMASCUS_HALBERD: return "dhal"
-        if name == JAMADHARS:        return "jam"
-        if name == IFRIT_SWORD:      return "ifrit"
-        if name == ORB_SUMMONER:     return "orb"
-        if name == BROAD_SWORD:      return "bs"
-        if name == CHAIN_ARMOR:      return "chain"
-        if name == DARK_ARMOR:       return "dark_arm"
-        if name == DARK_MASK:        return "dark_mask"
-        if name == DARK_GLOVES:      return "dark_gloves"
-        if name == DARK_BOOTS:       return "dark_boots"
-        if name == GNOME_GUN:        return "gnome_gun"
-        if name == ANGLAHEL:         return "anglahel"
-        if name == ARONDI:           return "arondi"
-        if name == BLOOD_JAMADHARS:  return "bjam"
-        if name == ORB_ZEPHYROS:     return "orb_zef"
-        # Кольца (только базовые создаются напрямую)
-        if name == RING_STR:         return "r_str"
-        if name == RING_AGI:         return "r_agi"
-        if name == RING_INT:         return "r_int"
-        if name == RING_COPPER:      return "r_cu"
-        if name == BATTLE_AXE:            return "baxe"
-        if name == MORGLAI:               return "morg"
-        if name == RAVEN_LONGBOW:         return "raven_bow"
-        if name == HUNTER_BOW:            return "hunt_bow"
-        if name == BLOOD_CLEAVER:         return "bcleaver"
-        if name == MAGE_SWORD:            return "msword"
-        if name == HELL_BLADE:            return "hblade"
-        if name == PRIEST_DARK_KATARS:    return "pdkatars"
-        if name == JUPITER_ORB:           return "jorb"
-        if name == PIERCING_WIND_ORB:     return "wind_orb"
-        if name == MOONLIGHT_SWORD:       return "moon_sword"
-        if name == RARKI_PRECISION_SWORD: return "rarki_sword"
-        return "x"
+    # Пункты: для колец берём базовые (без грейда); иначе — всё из категории
+    if cat_name == "Кольца":
+        items = list(BASIC_RINGS)  # имена
+    else:
+        codes = _codes_from_category(cat_name)          # коды
+        items = [CODE_TO_ITEM[c] for c in codes]        # имена
 
     rows: List[List[InlineKeyboardButton]] = []
     for it in items:
-        if _is_ring(it):
-            text = f"Создать {it}"
-        else:
-            text = _label_with_base_plus(it)
+        label = _label_with_base_plus(it)               # «Аронди+3», «Крылья жизни+2», кольца без +0
+        code  = code_for_item(it)
         rows.append([
             InlineKeyboardButton(
-                text=text,
-                callback_data=f"u:{owner_id}:cr:{code_for(it)}"
+                text=label,
+                callback_data=f"u:{owner_id}:cr:{code}"
             )
         ])
 
     rows.append([InlineKeyboardButton(text="⬅ К разделам", callback_data=f"u:{owner_id}:choose")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def code_for_item(name: str) -> str:
-    if name == HALBERD:           return "h"
-    if name == ARMOR:             return "a"
-    if name == WINGS:             return "w"
-    if name == HELMET:            return "helmet"
-    if name == BOOTS:             return "boots"
-    if name == GLOVES:            return "gloves"
-    if name == TWO_HANDED_SWORD:  return "ts"
-    if name == SHIELD:            return "shield"
-    if name == ELF_BOW:           return "bow"
-    if name == HELL_KATARS:       return "katars"
-    if name == ELF_SWORD:         return "esword"
-    if name == ORB_SUMMONER:      return "orb"
-
-    # новые
-    if name == BROAD_SWORD:       return "bs"
-    if name == CHAIN_ARMOR:       return "chain"
-    if name == DARK_ARMOR:        return "dark_arm"
-    if name == DARK_MASK:         return "dark_mask"
-    if name == DARK_GLOVES:       return "dark_gloves"
-    if name == DARK_BOOTS:        return "dark_boots"
-
-    if name == GNOME_GUN:         return "gnome_gun"
-    if name == ANGLAHEL:          return "anglahel"
-    if name == ARONDI:            return "arondi"
-    if name == BLOOD_JAMADHARS:   return "bjam"
-    if name == ORB_ZEPHYROS:      return "orb_zef"
-    if name == BATTLE_AXE:            return "baxe"
-    if name == MORGLAI:               return "morg"
-    if name == RAVEN_LONGBOW:         return "raven_bow"
-    if name == HUNTER_BOW:            return "hunt_bow"
-    if name == BLOOD_CLEAVER:         return "bcleaver"
-    if name == MAGE_SWORD:            return "msword"
-    if name == HELL_BLADE:            return "hblade"
-    if name == PRIEST_DARK_KATARS:    return "pdkatars"
-    if name == JUPITER_ORB:           return "jorb"
-    if name == PIERCING_WIND_ORB:     return "wind_orb"
-    if name == MOONLIGHT_SWORD:       return "moon_sword"
-    if name == RARKI_PRECISION_SWORD: return "rarki_sword"
-
-
-    if name == RING_STR:         return "r_str"
-    if name == RING_STR_GLOW:    return "r_str_g"
-    if name == RING_STR_SHINY:   return "r_str_s"
-    if name == RING_STR_HIGH:    return "r_str_h"
-
-    if name == RING_AGI:         return "r_agi"
-    if name == RING_AGI_GLOW:    return "r_agi_g"
-    if name == RING_AGI_SHINY:   return "r_agi_s"
-    if name == RING_AGI_HIGH:    return "r_agi_h"
-
-    if name == RING_INT:         return "r_int"
-    if name == RING_INT_GLOW:    return "r_int_g"
-    if name == RING_INT_SHINY:   return "r_int_s"
-    if name == RING_INT_HIGH:    return "r_int_h"
-
-    if name == RING_COPPER:      return "r_cu"
-    if name == RING_BRONZE:      return "r_br"
-    if name == RING_ANTIPARAL:   return "r_antip"
-    if name == RING_BRAVERY:     return "r_brav"
-    if name == RING_DESTRUCTION:  return "r_destr"
-    if name == RING_RAGE:         return "r_rage"
-
-    return "x"
-
-
-
-
 
 def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
@@ -2586,7 +2775,7 @@ def inventory_text(u: UserState, page: int) -> str:
 CR_PAGE_SIZE = 12
 
 def _category_names() -> list[str]:
-    # Единая точка истины (совпадает с /help)
+     # Единая точка истины (совпадает с /help)
      return list(CATEGORIES.keys())
 
 def _filter_items_for_class(code_list: List[str], class_name: Optional[str]) -> List[tuple[str, str]]:
@@ -2718,8 +2907,6 @@ def equip_from_inventory(u: UserState, inv_idx: int, owner_id: int) -> Tuple[boo
     else:
         slot = slot_key
 
-    # ⛔ НЕ ПЕРЕЗАТИРАЕМ slot СНОВА:
-    # slot = slot_for_item(it.name)  # ← ЭТО СТРОЧКУ УДАЛИТЬ
 
     if slot == SLOT_WEAPON:
         cur_shield = u.equipment.get(SLOT_GEAR)
@@ -3589,6 +3776,35 @@ GRANT_CODES.update({
     "rarki_sword":  ("equip", RARKI_PRECISION_SWORD),
 })
 
+GRANT_CODES.update({
+    "mith_heavy":    ("equip", MITHRIL_HEAVY_ARMOR),
+    "magic_iron":    ("equip", MAGIC_IRON_ARMOR),
+    "magic_chain":   ("equip", MAGIC_CHAIN_ARMOR),
+    "mith_light":    ("equip", MITHRIL_LIGHT_ARMOR),
+    "velken_arm":    ("equip", VELKEN_ARMOR),
+    "glory_arm":     ("equip", GLORY_ARMOR),
+
+    "mith_gloves":   ("equip", MITHRIL_GLOVES),
+    "str_gloves":    ("equip", STRENGTH_GLOVES),
+    "velken_gloves": ("equip", VELKEN_GLOVES),
+
+    "mith_boots":    ("equip", MITHRIL_BOOTS),
+    "velken_boots":  ("equip", VELKEN_BOOTS),
+
+    "mith_helm":     ("equip", MITHRIL_HELMET),
+    "velken_mask":   ("equip", VELKEN_MASK),
+
+    "guard_tshield": ("equip", GUARDIAN_TOWER_SHIELD),
+    "bone_shield":   ("equip", BONE_SHIELD),
+    "reflect_sh":    ("equip", REFLECTION_SHIELD),
+    "ass_brace":     ("equip", ASSASSIN_BRACELET),
+    "guard_brace":   ("equip", GUARDIAN_BRACELET),
+
+    "soul_wings":    ("equip", SOUL_WINGS),
+    "cloak_protect": ("equip", CLOAK_OF_PROTECTION),
+})
+
+
 
 def grant_to_user(chat_id: int, user_id: int, kind: str, name: str, amount: int) -> Tuple[bool, str]:
     """
@@ -3774,7 +3990,7 @@ async def callbacks(cq: CallbackQuery):
         return
 
     # Если уже что-то обрабатывается — разрешаем только безопасные действия
-    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew", "gear", "gear:open", "gear:noop")
+    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew", "getnewtmpl", "gear", "gear:open", "gear:noop")
     if u.busy and action not in SAFE_WHEN_BUSY:
         await safe_answer(cq, "Подождите, идёт обработка…")
         return
@@ -4073,7 +4289,7 @@ async def callbacks(cq: CallbackQuery):
 
         # Если раздел бесклассовый (например, Кольца) — сразу показываем список
         if cat_name in CLASSLESS_CATEGORIES:
-            code_list = _codes_from_category(cat_name)
+            code_list = [code_for_item(x) for x in BASIC_RINGS if code_for_item(x) in CODE_TO_ITEM]
             items = _filter_items_for_class(code_list, None)  # → [(code, name)]
             await schedule_edit(
                 cq.message,
@@ -4193,7 +4409,13 @@ async def callbacks(cq: CallbackQuery):
             "dhal", "jam", "ifrit", "orb",
             "bs", "chain", "dark_arm","dark_mask","dark_gloves","dark_boots",
             "gnome_gun","anglahel","arondi","bjam","orb_zef", "baxe","morg","raven_bow","hunt_bow","bcleaver","msword",
-"hblade","pdkatars","jorb","wind_orb","moon_sword","rarki_sword",
+"hblade","pdkatars","jorb","wind_orb","moon_sword","rarki_sword",            "mith_heavy","magic_iron","magic_chain","mith_light","velken_arm","glory_arm",
+            "mith_gloves","str_gloves","velken_gloves",
+            "mith_boots","velken_boots",
+            "mith_helm","velken_mask",
+            "guard_tshield","bone_shield","reflect_sh","ass_brace","guard_brace",
+            "soul_wings","cloak_protect",
+
             # базовые кольца:
             "r_str","r_agi","r_int","r_cu"
         ):
@@ -4243,6 +4465,32 @@ async def callbacks(cq: CallbackQuery):
         elif mode == "wind_orb":     item_name = PIERCING_WIND_ORB
         elif mode == "moon_sword":   item_name = MOONLIGHT_SWORD
         elif mode == "rarki_sword":  item_name = RARKI_PRECISION_SWORD
+        elif mode == "mith_heavy":    item_name = MITHRIL_HEAVY_ARMOR
+        elif mode == "magic_iron":    item_name = MAGIC_IRON_ARMOR
+        elif mode == "magic_chain":   item_name = MAGIC_CHAIN_ARMOR
+        elif mode == "mith_light":    item_name = MITHRIL_LIGHT_ARMOR
+        elif mode == "velken_arm":    item_name = VELKEN_ARMOR
+        elif mode == "glory_arm":     item_name = GLORY_ARMOR
+
+        elif mode == "mith_gloves":   item_name = MITHRIL_GLOVES
+        elif mode == "str_gloves":    item_name = STRENGTH_GLOVES
+        elif mode == "velken_gloves": item_name = VELKEN_GLOVES
+
+        elif mode == "mith_boots":    item_name = MITHRIL_BOOTS
+        elif mode == "velken_boots":  item_name = VELKEN_BOOTS
+
+        elif mode == "mith_helm":     item_name = MITHRIL_HELMET
+        elif mode == "velken_mask":   item_name = VELKEN_MASK
+
+        elif mode == "guard_tshield": item_name = GUARDIAN_TOWER_SHIELD
+        elif mode == "bone_shield":   item_name = BONE_SHIELD
+        elif mode == "reflect_sh":    item_name = REFLECTION_SHIELD
+        elif mode == "ass_brace":     item_name = ASSASSIN_BRACELET
+        elif mode == "guard_brace":   item_name = GUARDIAN_BRACELET
+
+        elif mode == "soul_wings":    item_name = SOUL_WINGS
+        elif mode == "cloak_protect": item_name = CLOAK_OF_PROTECTION
+
 
         else:
             item_name = HALBERD
@@ -4254,6 +4502,10 @@ async def callbacks(cq: CallbackQuery):
 
             base_lvl = initial_level_for(item_name)
             it = ItemState(name=item_name, level=base_lvl, alive=True)
+
+            # кладём предмет «в руки» и запоминаем шаблон для getnewtmpl
+            u.item = it
+            u.last_item_template = item_name
 
             u.stats.attempts += 1
             save_user_state(chat_id, owner_id)
@@ -4313,7 +4565,7 @@ async def callbacks(cq: CallbackQuery):
                 text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
                 reply_markup=kb_create_menu(owner_id),  # вернулись к меню выбора
             )
-            await safe_answer(cq, f"Удалено: {removed.name} +{removed.level}")
+            await safe_answer(cq, f"Удалено: {item_label(removed)}")
             return
 
     if action == "inv":
@@ -4405,6 +4657,7 @@ async def callbacks(cq: CallbackQuery):
                 await set_busy_ui(cq.message, owner_id, name, u)
                 taken = u.inventory.pop(idx)
                 u.item = taken
+                u.last_item_template = taken.name
                 save_user_state(chat_id, owner_id)
                 await schedule_edit(
                     cq.message,
@@ -4571,9 +4824,12 @@ async def callbacks(cq: CallbackQuery):
 
                 # Выдаём награду
                 if kind == "equip":
-                    u.inventory.append(ItemState(name=name_reward, level=val, alive=True))
-                    # кольца показываем без +0
-                    reward_text = name_reward if _is_ring(name_reward) else f"{name_reward} +{val}"
+                    if name_reward in CHEST_UNIQUE_MIN_LVL:
+                        give_lvl = CHEST_UNIQUE_MIN_LVL[name_reward]
+                    else:
+                        give_lvl = int(val)
+                    u.inventory.append(ItemState(name=name_reward, level=give_lvl, alive=True))
+                    reward_text = name_reward if _is_ring(name_reward) else f"{name_reward} +{give_lvl}"
                 else:
                     u.stacks[name_reward] = u.stacks.get(name_reward, 0) + int(val)
                     reward_text = f"{name_reward} ×{val}"
