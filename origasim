@@ -3957,9 +3957,12 @@ async def cmd_ulog(m: Message):
     if chunk:
         await m.reply("\n".join(chunk))
 
-# ========================== ОБМЕН ПРЕДМЕТАМИ (v4: одна панель, мультивыбор ≤6, автоотмена) ==========================
+TRADE_CB = "tr"   # уникальный префикс для обмена
+
+# ========================== ОБМЕН ПРЕДМЕТАМИ (v4.1: одна панель, мультивыбор ≤6, автоотмена, стэки) ==========================
 # Зависимости: BOT_SINGLETON, sqlite3, time, asyncio, re, aiogram types, ваши утилы:
-#  display_name, ensure_player, load_user_state, save_user_state, item_label, safe_answer, etc.
+# display_name, ensure_player, load_user_state, save_user_state, item_label, safe_answer,
+# а также константы GOLDEN_KEY, GOLDEN_CHEST, RING_SCROLL.
 
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Tuple, List
@@ -3968,7 +3971,15 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, C
 from aiogram.filters import Command
 from aiogram import F
 
-MAX_TRADE_ITEMS = 6  # максимум предметов от одной стороны
+MAX_TRADE_ITEMS = 6  # максимум «позиций» в оффере от одной стороны (слот руки, предмет из инвентаря, либо один тип стэка)
+
+# стэковые предметы, которые разрешаем обменивать
+STACK_NAMES = (GOLDEN_KEY, GOLDEN_CHEST, RING_SCROLL)
+STACK_LABELS = {
+    GOLDEN_KEY: "🔑 Золотой ключ",
+    GOLDEN_CHEST: "🎁 Золотой сундук",
+    RING_SCROLL: "📜 Свиток усиления колец",
+}
 
 # ---- ник по user_id ----
 def _nick(chat_id: int, user_id: int, fallback: str = "") -> str:
@@ -3989,19 +4000,19 @@ class Trade:
     phase: str = "offer"                 # offer -> pick_a -> pick_b -> confirm -> done/cancel
     selecting_user_id: Optional[int] = None
 
-    # мультивыбор: список ("hand"| "inv", index)
-    a_offers: List[Tuple[str, int]] = field(default_factory=list)
-    b_offers: List[Tuple[str, int]] = field(default_factory=list)
+    # мультивыбор: ("hand",-1) | ("inv", idx) | ("stack", name, qty)
+    a_offers: List[Tuple] = field(default_factory=list)
+    b_offers: List[Tuple] = field(default_factory=list)
 
     a_confirmed: bool = False
     b_confirmed: bool = False
 
-    # одна панель на пользователя
+    # одна панель на пользователя (редактируем её всегда, новые не создаём)
     a_msg_id: Optional[int] = None
     b_msg_id: Optional[int] = None
 
-    # подрежим выбора (внутри одной панели)
-    a_ui_mode: str = "main"             # main | list
+    # подрежим выбора у каждого (main | list | stacks) и страница листинга инвентаря
+    a_ui_mode: str = "main"
     b_ui_mode: str = "main"
     a_page: int = 0
     b_page: int = 0
@@ -4029,7 +4040,7 @@ def is_user_locked_by_trade(uid: int) -> bool:
         return False
     return t.selecting_user_id != uid
 
-# ---- безопасные PM операции ----
+# ---------- helpers: PM edit/send & panel updates ----------
 async def _pm_send(uid: int, text: str, *, reply_markup=None) -> Optional[int]:
     if BOT_SINGLETON is None:
         return None
@@ -4039,24 +4050,55 @@ async def _pm_send(uid: int, text: str, *, reply_markup=None) -> Optional[int]:
     except Exception:
         return None
 
-async def _pm_edit(uid: int, msg_id: int, text: str, *, reply_markup=None) -> Optional[int]:
-    if BOT_SINGLETON is None:
+async def _pm_edit(uid: int, msg_id: Optional[int], text: str, *, reply_markup=None) -> Optional[int]:
+    """
+    Редактирует СУЩЕСТВУЮЩЕЕ сообщение. Никогда не создаёт новое.
+    Возвращает msg_id как есть (даже если редактирование не удалось).
+    """
+    if BOT_SINGLETON is None or msg_id is None:
         return msg_id
     try:
         await BOT_SINGLETON.edit_message_text(chat_id=uid, message_id=msg_id, text=text, reply_markup=reply_markup)
-        return msg_id
     except Exception:
-        # если не удалось редактировать (удалено/изменилось) — отправим заново
-        new_id = await _pm_send(uid, text, reply_markup=reply_markup)
-        return new_id if new_id is not None else msg_id
+        # молча игнорируем (сообщение могло быть удалено пользователем)
+        pass
+    return msg_id
+
+def _panel_payload(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
+    return _render_panel(t, viewer_id)
+
+async def _update_panel(uid: int, t: Trade, msg_id: Optional[int], *, create_missing: bool) -> Optional[int]:
+    """
+    Обновляет панель пользователя.
+    - create_missing=False: только редактируем существующую, новые НЕ создаём.
+    - create_missing=True: можно создать новое (используем при первом показе).
+    """
+    text, kb = _panel_payload(t, uid)
+    if msg_id is None:
+        if create_missing:
+            return await _pm_send(uid, text, reply_markup=kb)
+        return None
+    return await _pm_edit(uid, msg_id, text, reply_markup=kb)
+
+async def _update_self_panel(t: Trade, uid: int):
+    """Обновляет ТОЛЬКО панель данного пользователя (без создания новых)."""
+    if uid == t.a_id:
+        t.a_msg_id = await _update_panel(t.a_id, t, t.a_msg_id, create_missing=False)
+    else:
+        t.b_msg_id = await _update_panel(t.b_id, t, t.b_msg_id, create_missing=False)
+
+async def _update_both_panels(t: Trade, *, create_missing: bool = False):
+    """Обновляет обе панели. По умолчанию НЕ создаёт новые (кроме первого показа)."""
+    t.a_msg_id = await _update_panel(t.a_id, t, t.a_msg_id, create_missing=create_missing)
+    t.b_msg_id = await _update_panel(t.b_id, t, t.b_msg_id, create_missing=create_missing)
 
 def _other_id(t: Trade, me: int) -> int:
     return t.b_id if me == t.a_id else t.a_id
 
-def _get_offers_for(t: Trade, uid: int) -> List[Tuple[str, int]]:
+def _get_offers_for(t: Trade, uid: int) -> List[Tuple]:
     return t.a_offers if uid == t.a_id else t.b_offers
 
-def _set_offers_for(t: Trade, uid: int, offers: List[Tuple[str, int]]):
+def _set_offers_for(t: Trade, uid: int, offers: List[Tuple]):
     if uid == t.a_id:
         t.a_offers = offers
     else:
@@ -4083,23 +4125,53 @@ def _set_page(t: Trade, uid: int, page: int):
 # ---- клавиатуры ----
 def _kb_offer_for_b(initiator_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Принять", callback_data=f"t:accept:{initiator_id}")],
-        [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"t:decline:{initiator_id}")],
+        [InlineKeyboardButton(text="✅ Принять", callback_data=f"{TRADE_CB}:accept:{initiator_id}")],
+        [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"{TRADE_CB}:decline:{initiator_id}")],
     ])
 
 def _kb_offer_for_a() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="t:cancel")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data="{TRADE_CB}:cancel")],
     ])
 
 def _kb_pick_main(uid: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📦 Открыть инвентарь", callback_data="t:pick:inv")],
-        [InlineKeyboardButton(text="✋ Добавить/убрать из руки", callback_data="t:pick:toggle:hand")],
-        [InlineKeyboardButton(text="🧹 Очистить выбор", callback_data="t:pick:clear")],
-        [InlineKeyboardButton(text="➡️ Далее", callback_data="t:pick:next")],
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="t:cancel")],
+        [InlineKeyboardButton(text="📦 Открыть инвентарь", callback_data="{TRADE_CB}:pick:inv")],
+        [InlineKeyboardButton(text="✋ Добавить/убрать из руки", callback_data="{TRADE_CB}:pick:toggle:hand")],
+        [InlineKeyboardButton(text="🧺 Стэки: 🔑 / 🎁 / 📜", callback_data="{TRADE_CB}:pick:stacks")],
+        [InlineKeyboardButton(text="🧹 Очистить выбор", callback_data="{TRADE_CB}:pick:clear")],
+        [InlineKeyboardButton(text="➡️ Далее", callback_data="{TRADE_CB}:pick:next")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data="{TRADE_CB}:cancel")],
     ])
+
+def _kb_pick_stacks(u: "UserState", current_offers: List[Tuple]) -> InlineKeyboardMarkup:
+    """
+    Управление количеством для каждого стэка.
+    Кнопки: -5, -1, +1, +5, Сбросить, Назад.
+    """
+    rows: List[List[InlineKeyboardButton]] = []
+
+    def chosen_qty(name: str) -> int:
+        for off in current_offers:
+            if isinstance(off, tuple) and len(off) == 3 and off[0] == "stack" and off[1] == name:
+                return int(off[2])
+        return 0
+
+    for name in STACK_NAMES:
+        have = int(u.stacks.get(name, 0))
+        cur = chosen_qty(name)
+        label = STACK_LABELS.get(name, name)
+        rows.append([InlineKeyboardButton(text=f"{label}: {cur} из {have}", callback_data="{TRADE_CB}:noop")])
+        rows.append([
+            InlineKeyboardButton(text="−5", callback_data=f"{TRADE_CB}:pick:stack:{name}:-5"),
+            InlineKeyboardButton(text="−1", callback_data=f"{TRADE_CB}:pick:stack:{name}:-1"),
+            InlineKeyboardButton(text="+1", callback_data=f"{TRADE_CB}:pick:stack:{name}:+1"),
+            InlineKeyboardButton(text="+5", callback_data=f"{TRADE_CB}:pick:stack:{name}:+5"),
+            InlineKeyboardButton(text="↺ Сброс", callback_data=f"{TRADE_CB}:pick:stack:{name}:0"),
+        ])
+
+    rows.append([InlineKeyboardButton(text="⬅ Назад", callback_data="{TRADE_CB}:pick:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
@@ -4112,29 +4184,29 @@ def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
         it = u.inventory[i]
         rows.append([InlineKeyboardButton(
             text=item_label(it),
-            callback_data=f"t:pick:toggle:inv:{i}"
+            callback_data=f"{TRADE_CB}:pick:toggle:inv:{i}"
         )])
 
     nav: List[InlineKeyboardButton] = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="« Назад", callback_data="t:pick:page:-1"))
+        nav.append(InlineKeyboardButton(text="« Назад", callback_data="{TRADE_CB}:pick:page:-1"))
     if end < total:
-        nav.append(InlineKeyboardButton(text="Вперёд »", callback_data="t:pick:page:+1"))
+        nav.append(InlineKeyboardButton(text="Вперёд »", callback_data="{TRADE_CB}:pick:page:+1"))
     if nav:
         rows.append(nav)
 
-    rows.append([InlineKeyboardButton(text="⬅ Закрыть инвентарь", callback_data="t:pick:back")])
+    rows.append([InlineKeyboardButton(text="⬅ Закрыть инвентарь", callback_data="{TRADE_CB}:pick:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def _kb_waiting() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="t:cancel")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data="{TRADE_CB}:cancel")],
     ])
 
 def _kb_confirm() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Принять обмен", callback_data="t:confirm")],
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="t:cancel")],
+        [InlineKeyboardButton(text="✅ Принять обмен", callback_data="{TRADE_CB}:confirm")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data="{TRADE_CB}:cancel")],
     ])
 
 # ---- рендер панели ----
@@ -4143,18 +4215,26 @@ def _render_panel(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
     ua = load_user_state(chat_id, t.a_id)
     ub = load_user_state(chat_id, t.b_id)
 
-    def labels_for(uid: int, offers: List[Tuple[str,int]]) -> str:
+    def labels_for(uid: int, offers: List[Tuple]) -> str:
         u = ua if uid == t.a_id else ub
         if not offers:
             return "—"
         out = []
-        for k, idx in offers:
-            if k == "hand":
-                if u.item and getattr(u.item, "alive", True):
-                    out.append(item_label(u.item))
-            elif k == "inv":
-                if 0 <= idx < len(u.inventory):
-                    out.append(item_label(u.inventory[idx]))
+        for off in offers:
+            if not isinstance(off, tuple):
+                continue
+            if len(off) == 2:
+                k, idx = off
+                if k == "hand":
+                    if u.item and getattr(u.item, "alive", True):
+                        out.append(item_label(u.item))
+                elif k == "inv":
+                    if 0 <= idx < len(u.inventory):
+                        out.append(item_label(u.inventory[idx]))
+            elif len(off) == 3:
+                k, name, qty = off
+                if k == "stack" and int(qty) > 0:
+                    out.append(f"{STACK_LABELS.get(name, name)} ×{int(qty)}")
         return ", ".join(out) if out else "—"
 
     head = f"🔁 Обмен с {_nick(chat_id, _other_id(t, viewer_id))}\n"
@@ -4206,6 +4286,17 @@ def _render_panel(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
                 )
                 kb = _kb_pick_list_from_state(my_state, my_page)
                 return text, kb
+            elif my_mode == "stacks":
+                text = (
+                    f"{head}"
+                    f"Ваш ход: выберите предметы (до {MAX_TRADE_ITEMS}).\n"
+                    f"{chosen_line}\n\n"
+                    f"Ваш офер: {my_line}\n"
+                    f"Офер оппонента: {opp_line}\n\n"
+                    f"Стэки:"
+                )
+                kb = _kb_pick_stacks(my_state, my_offers)
+                return text, kb
             else:
                 text = (
                     f"{head}"
@@ -4243,25 +4334,15 @@ def _render_panel(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
 
     return head + "Состояние неизвестно.", _kb_waiting()
 
-async def _update_panel_for(uid: int, t: Trade, msg_id: Optional[int]) -> Optional[int]:
-    text, kb = _render_panel(t, uid)
-    if msg_id is None:
-        return await _pm_send(uid, text, reply_markup=kb)
-    return await _pm_edit(uid, msg_id, text, reply_markup=kb)
-
-async def _update_both_panels(t: Trade):
-    t.a_msg_id = await _update_panel_for(t.a_id, t, t.a_msg_id)
-    t.b_msg_id = await _update_panel_for(t.b_id, t, t.b_msg_id)
-
-# ---- авто-таймаут ----
+# ---- авто-таймаут оффера ----
 async def _offer_timeout_watcher(key: Tuple[int, int]):
     try:
         await asyncio.sleep(60)
         t = TRADES.get(key)
-        if not t: return
-        if t.phase != "offer": return
+        if not t or t.phase != "offer":
+            return
         t.phase = "cancel"
-        await _update_both_panels(t)
+        await _update_both_panels(t, create_missing=False)
         TRADES.pop(key, None)
     finally:
         TRADE_TIMEOUT_TASKS.pop(key, None)
@@ -4335,7 +4416,7 @@ async def cmd_trade(m: Message):
     )
     TRADES[key] = t
 
-    # PM второму
+    # PM B (первый показ — можно создавать)
     text_b, kb_b = _render_panel(t, b_id)
     b_msg_id = await _pm_send(b_id, text_b, reply_markup=kb_b)
     if not b_msg_id:
@@ -4344,12 +4425,13 @@ async def cmd_trade(m: Message):
         return
     t.b_msg_id = b_msg_id
 
-    # PM инициатору
+    # PM A (первый показ)
     text_a, kb_a = _render_panel(t, a_id)
     t.a_msg_id = await _pm_send(a_id, text_a, reply_markup=kb_a)
 
     await m.reply("Приглашение на обмен отправлено в личные сообщения. Откройте ЛС с ботом — там панель обмена.")
 
+    # авто-таймер
     task = asyncio.create_task(_offer_timeout_watcher(key))
     TRADE_TIMEOUT_TASKS[key] = task
 
@@ -4368,13 +4450,18 @@ async def cmd_trade_cancel(m: Message):
     await m.reply("Сделка отменена.")
 
 # ---- колбэки ----
-@router.callback_query(F.data.startswith("t:"))
+@router.callback_query(F.data.startswith(f"{TRADE_CB}:"))
 async def trade_callbacks(cq: CallbackQuery):
     user_id = cq.from_user.id
     parts = cq.data.split(":")
     cmd = parts[1] if len(parts) >= 2 else ""
 
-    # accept/decline до создания панелей
+    # Заглушка для некликабельных строк
+    if cmd == "noop":
+        await safe_answer(cq, "—")
+        return
+
+    # accept/decline (может прийти до наличия панелей)
     if cmd in ("accept", "decline"):
         if len(parts) < 3:
             await safe_answer(cq, "Нет данных", show_alert=True); return
@@ -4389,17 +4476,19 @@ async def trade_callbacks(cq: CallbackQuery):
 
         if cmd == "decline":
             t.phase = "cancel"
-            await _update_both_panels(t)
+            await _update_both_panels(t, create_missing=False)
             TRADES.pop(key, None)
             await safe_answer(cq, "Отклонено")
             return
 
+        # accept -> переход к выбору A
         t.phase = "pick_a"
         t.selecting_user_id = t.a_id
-        await _update_both_panels(t)
+        await _update_both_panels(t, create_missing=False)
         await safe_answer(cq, "Принято")
         return
 
+    # ниже — должен существовать t
     t = _trade_for_user(user_id)
     if not t:
         await safe_answer(cq, "Сделки нет", show_alert=True); return
@@ -4411,13 +4500,13 @@ async def trade_callbacks(cq: CallbackQuery):
         task = TRADE_TIMEOUT_TASKS.pop(key, None)
         if task: task.cancel()
         t.phase = "cancel"
-        await _update_both_panels(t)
+        await _update_both_panels(t, create_missing=False)
         await safe_answer(cq, "Отменено")
         return
 
     # блокировка хода
-    if is_user_locked_by_trade(user_id):
-        await safe_answer(cq, "Сейчас ход другого игрока.", show_alert=True)
+    if is_user_locked_by_trade(cq.from_user.id) and cq.data.startswith("tr:"):
+        await safe_answer(cq, "Сейчас ход другого игрока в обмене.", show_alert=True)
         return
 
     # --- выбор ---
@@ -4432,13 +4521,19 @@ async def trade_callbacks(cq: CallbackQuery):
 
         if sub == "inv":
             _set_ui_mode(t, user_id, "list")
-            await _update_both_panels(t)
+            await _update_self_panel(t, user_id)
             await safe_answer(cq, "Инвентарь")
+            return
+
+        if sub == "stacks":
+            _set_ui_mode(t, user_id, "stacks")
+            await _update_self_panel(t, user_id)
+            await safe_answer(cq, "Стэки")
             return
 
         if sub == "back":
             _set_ui_mode(t, user_id, "main")
-            await _update_both_panels(t)
+            await _update_self_panel(t, user_id)
             await safe_answer(cq, "Назад")
             return
 
@@ -4454,13 +4549,12 @@ async def trade_callbacks(cq: CallbackQuery):
             elif direction == "-1":
                 page = max(0, page - 1)
             _set_page(t, user_id, page)
-            await _update_both_panels(t)
+            await _update_self_panel(t, user_id)
             await safe_answer(cq, "Страница")
             return
 
         if sub == "toggle":
             what = parts[3] if len(parts) >= 4 else ""
-            # toggle hand
             if what == "hand":
                 if not (u.item and getattr(u.item, "alive", True)):
                     await safe_answer(cq, "В руках нет предмета", show_alert=True); return
@@ -4471,11 +4565,10 @@ async def trade_callbacks(cq: CallbackQuery):
                         await safe_answer(cq, f"Максимум {MAX_TRADE_ITEMS} предметов", show_alert=True); return
                     my_offers.append(("hand", -1))
                 _set_offers_for(t, user_id, my_offers)
-                await _update_both_panels(t)
+                await _update_self_panel(t, user_id)
                 await safe_answer(cq, "Готово")
                 return
 
-            # toggle inv index
             if what == "inv":
                 if len(parts) < 5:
                     await safe_answer(cq, "Нет индекса", show_alert=True); return
@@ -4493,13 +4586,68 @@ async def trade_callbacks(cq: CallbackQuery):
                         await safe_answer(cq, f"Максимум {MAX_TRADE_ITEMS} предметов", show_alert=True); return
                     my_offers.append(key_tuple)
                 _set_offers_for(t, user_id, my_offers)
-                await _update_both_panels(t)
+                await _update_self_panel(t, user_id)
                 await safe_answer(cq, "Готово")
                 return
 
+        if sub == "stack":
+            # {TRADE_CB}:pick:stack:{name}:+1|+5|-1|-5|0
+            if len(parts) < 5:
+                await safe_answer(cq, "Нет данных", show_alert=True); return
+            name = parts[3]
+            delta = parts[4]
+            if name not in STACK_NAMES:
+                await safe_answer(cq, "Неизвестный стэк", show_alert=True); return
+
+            have = int(u.stacks.get(name, 0))
+            # найти текущую запись
+            cur = 0
+            pos = -1
+            for i, off in enumerate(my_offers):
+                if isinstance(off, tuple) and len(off) == 3 and off[0] == "stack" and off[1] == name:
+                    cur = int(off[2]); pos = i; break
+
+            def set_qty(q: int):
+                nonlocal my_offers, pos, cur
+                q = max(0, min(have, q))
+                # если новой записью добавляем ещё одну позицию — проверим лимит
+                if cur == 0 and q > 0 and len(my_offers) >= MAX_TRADE_ITEMS:
+                    raise ValueError(f"Максимум {MAX_TRADE_ITEMS} предметов")
+                if q == 0:
+                    if pos != -1:
+                        my_offers = my_offers[:pos] + my_offers[pos+1:]
+                else:
+                    entry = ("stack", name, q)
+                    if pos == -1:
+                        my_offers.append(entry)
+                    else:
+                        my_offers[pos] = entry
+                _set_offers_for(t, user_id, my_offers)
+
+            try:
+                if delta == "0":
+                    set_qty(0)
+                elif delta == "+1":
+                    set_qty(cur + 1)
+                elif delta == "+5":
+                    set_qty(cur + 5)
+                elif delta == "-1":
+                    set_qty(cur - 1)
+                elif delta == "-5":
+                    set_qty(cur - 5)
+                else:
+                    await safe_answer(cq, "Неверное действие", show_alert=True); return
+            except ValueError as e:
+                await safe_answer(cq, str(e), show_alert=True); return
+
+            _set_ui_mode(t, user_id, "stacks")
+            await _update_self_panel(t, user_id)
+            await safe_answer(cq, "Готово")
+            return
+
         if sub == "clear":
             _set_offers_for(t, user_id, [])
-            await _update_both_panels(t)
+            await _update_self_panel(t, user_id)
             await safe_answer(cq, "Выбор очищен")
             return
 
@@ -4508,12 +4656,12 @@ async def trade_callbacks(cq: CallbackQuery):
             if user_id == t.a_id and t.phase == "pick_a":
                 t.phase = "pick_b"; t.selecting_user_id = t.b_id
                 _set_ui_mode(t, t.b_id, "main")
-                await _update_both_panels(t)
+                await _update_both_panels(t, create_missing=False)
                 await safe_answer(cq, "Ход передан")
                 return
             if user_id == t.b_id and t.phase == "pick_b":
                 t.phase = "confirm"; t.selecting_user_id = None
-                await _update_both_panels(t)
+                await _update_both_panels(t, create_missing=False)
                 await safe_answer(cq, "К подтверждению")
                 return
 
@@ -4530,7 +4678,8 @@ async def trade_callbacks(cq: CallbackQuery):
         else:
             await safe_answer(cq, "Не ваша сделка", show_alert=True); return
 
-        await _update_both_panels(t)
+        # подтверждение — обновляем только свою панель
+        await _update_self_panel(t, user_id)
         await safe_answer(cq, "Готово")
 
         if t.a_confirmed and t.b_confirmed:
@@ -4538,40 +4687,74 @@ async def trade_callbacks(cq: CallbackQuery):
             ua = load_user_state(chat_id, t.a_id)
             ub = load_user_state(chat_id, t.b_id)
 
-            # изъять несколько предметов; для инв — по убывающим индексам
-            def _take_many(u: "UserState", offers: List[Tuple[str, int]]) -> List["ItemState"]:
-                hand = [o for o in offers if o[0] == "hand"]
-                invs = sorted([o[1] for o in offers if o[0] == "inv"], reverse=True)
+            # забрать предметы (инв по убыв. индексу; рука — если жива)
+            def _take_many(u: "UserState", offers: List[Tuple]) -> List["ItemState"]:
+                hand = [o for o in offers if isinstance(o, tuple) and len(o) == 2 and o[0] == "hand"]
+                invs = sorted([o[1] for o in offers if isinstance(o, tuple) and len(o) == 2 and o[0] == "inv"], reverse=True)
                 out: List["ItemState"] = []
                 for idx in invs:
                     if 0 <= idx < len(u.inventory):
                         out.append(u.inventory.pop(idx))
                 if hand and u.item and getattr(u.item, "alive", True):
-                    out.append(u.item)
-                    u.item = None
+                    out.append(u.item); u.item = None
                 return out
+
+            # собрать выбранные стэки (не списываем здесь)
+            def _take_stacks(u: "UserState", offers: List[Tuple]) -> Dict[str, int]:
+                res: Dict[str, int] = {}
+                for off in offers:
+                    if isinstance(off, tuple) and len(off) == 3 and off[0] == "stack":
+                        name, qty = off[1], int(off[2])
+                        if qty > 0:
+                            res[name] = res.get(name, 0) + qty
+                return res
 
             a_items = _take_many(ua, t.a_offers)
             b_items = _take_many(ub, t.b_offers)
+            a_stacks = _take_stacks(ua, t.a_offers)  # {name: qty}
+            b_stacks = _take_stacks(ub, t.b_offers)
 
-            # проверка места (после изъятия у отдающих)
+            # проверим, что у отдающих хватает стэков
+            for name, qty in a_stacks.items():
+                if int(ua.stacks.get(name, 0)) < qty:
+                    t.phase = "cancel"
+                    await _update_both_panels(t, create_missing=False)
+                    TRADES.pop(key, None)
+                    return
+            for name, qty in b_stacks.items():
+                if int(ub.stacks.get(name, 0)) < qty:
+                    t.phase = "cancel"
+                    await _update_both_panels(t, create_missing=False)
+                    TRADES.pop(key, None)
+                    return
+
+            # списываем у отдающих стэки
+            for name, qty in a_stacks.items():
+                ua.stacks[name] = int(ua.stacks.get(name, 0)) - qty
+            for name, qty in b_stacks.items():
+                ub.stacks[name] = int(ub.stacks.get(name, 0)) - qty
+
+            # проверка места (только для вещей, стэки места не занимают)
             if len(ub.inventory) + len(a_items) > ub.inv_capacity:
-                # откат A -> вернуть предметы A обратно
+                # откат A-вещей
                 for it in reversed(a_items):
                     if len(ua.inventory) < ua.inv_capacity:
                         ua.inventory.append(it)
                     elif ua.item is None and getattr(it, "alive", True):
                         ua.item = it
                     else:
-                        ua.inventory.append(it)  # если переполнено, просто кладём (как в игре у тебя принято)
+                        ua.inventory.append(it)
+                # откат списанных стэков A
+                for name, qty in a_stacks.items():
+                    ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
                 t.phase = "cancel"
-                await _update_both_panels(t)
+                await _update_both_panels(t, create_missing=False)
                 TRADES.pop(key, None)
                 save_user_state(chat_id, t.a_id); save_user_state(chat_id, t.b_id)
                 return
 
             if len(ua.inventory) + len(b_items) > ua.inv_capacity:
-                # откат B -> вернуть предметы B обратно
+                # откат B-вещей
                 for it in reversed(b_items):
                     if len(ub.inventory) < ub.inv_capacity:
                         ub.inventory.append(it)
@@ -4579,29 +4762,34 @@ async def trade_callbacks(cq: CallbackQuery):
                         ub.item = it
                     else:
                         ub.inventory.append(it)
+                # откат списанных стэков B
+                for name, qty in b_stacks.items():
+                    ub.stacks[name] = int(ub.stacks.get(name, 0)) + qty
                 t.phase = "cancel"
-                await _update_both_panels(t)
+                await _update_both_panels(t, create_missing=False)
                 TRADES.pop(key, None)
                 save_user_state(chat_id, t.a_id); save_user_state(chat_id, t.b_id)
                 return
 
-            # выдача
-            for it in b_items:
-                ua.inventory.append(it)
-            for it in a_items:
-                ub.inventory.append(it)
+            # выдача вещей
+            for it in b_items: ua.inventory.append(it)
+            for it in a_items: ub.inventory.append(it)
+            # выдача стэков
+            for name, qty in b_stacks.items():
+                ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
+            for name, qty in a_stacks.items():
+                ub.stacks[name] = int(ub.stacks.get(name, 0)) + qty
 
-            save_user_state(chat_id, t.a_id)
-            save_user_state(chat_id, t.b_id)
+            save_user_state(chat_id, t.a_id); save_user_state(chat_id, t.b_id)
 
             t.phase = "done"
-            await _update_both_panels(t)
+            await _update_both_panels(t, create_missing=False)
             TRADES.pop(key, None)
         return
 
     await safe_answer(cq, "Ок")
 
-# ======================== /ОБМЕН ПРЕДМЕТАМИ (v4) ========================
+# ======================== /ОБМЕН ПРЕДМЕТАМИ (v4.1) ========================
 
 # ---------- callbacks ----------
 @router.callback_query(F.data.startswith("u:"))
