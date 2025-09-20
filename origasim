@@ -451,7 +451,7 @@ def _env_int(name: str, default: int) -> int:
 
 EDIT_RATE_SECONDS = _env_float("EDIT_RATE_SECONDS", 1.5)
 EDIT_DEBOUNCE_MS  = _env_int("EDIT_DEBOUNCE_MS", 350)
-USER_COOLDOWN_SEC = _env_float("USER_COOLDOWN_MS", 350) / 1000
+USER_COOLDOWN_SEC = _env_float("USER_COOLDOWN_MS", 350) / 1000.0
 FLOOD_FALLBACK    = _env_int("FLOOD_FALLBACK", 1) == 1
 RETRY_THRESHOLD   = _env_float("RETRY_THRESHOLD_SEC", 3.0)
 
@@ -1557,6 +1557,40 @@ def slot_for_item(item_name: str) -> Optional[str]:
 
     return None
 
+# --- ВАЖНО: резолвер реального слота с учётом состояния пользователя ---
+def is_ring_slot(slot: str) -> bool:
+    return slot in {SLOT_RING1, SLOT_RING2}
+
+def resolve_slot_for_item(u: "UserState", item_name: str, preferred_slot: Optional[str] = None) -> Optional[str]:
+    """
+    Преобразует типовой слот (в т.ч. 'ring') в реальный слот пользователя.
+    - Если передан preferred_slot и он валиден для предмета — используем его.
+    - Для колец выбираем ring1/ring2: сначала preferred_slot, затем пустой, затем тот, что уже занят.
+    - Для прочих предметов возвращает фиксированный слот (как и раньше).
+    """
+    base_slot = slot_for_item(item_name)
+    if base_slot is None:
+        return None
+
+    # Не-кольца: слот фиксированный
+    if base_slot != SLOT_RING:
+        return base_slot
+
+    # Кольца: нужно выбрать ring1/ring2
+    if preferred_slot and is_ring_slot(preferred_slot):
+        return preferred_slot
+
+    # если есть пустой слот под кольцо — используем его
+    r1 = u.equipment.get(SLOT_RING1)
+    r2 = u.equipment.get(SLOT_RING2)
+    if r1 is None:
+        return SLOT_RING1
+    if r2 is None:
+        return SLOT_RING2
+
+    # оба заняты — по умолчанию заменяем ring1
+    return SLOT_RING1
+
 # ----- Классы (коды и подписи) -----
 CLASS_BUTTONS = [
     ("k", "Рыцарь"),
@@ -2607,8 +2641,10 @@ def kb_class_select(owner_id: int) -> InlineKeyboardMarkup:
 
 def decode_class_code(code: str) -> Optional[str]:
     return {
-        "kn": CLASS_KNIGHT, "ra": CLASS_RANGER, "mg": CLASS_MAGE, "as": CLASS_ASSASSIN, "sm": CLASS_SUMMONER
+        "kn": CLASS_KNIGHT, "ra": CLASS_RANGER, "mg": CLASS_MAGE, "as": CLASS_ASSASSIN, "sm": CLASS_SUMMONER,
+        "k": CLASS_KNIGHT,  "r": CLASS_RANGER,  "m": CLASS_MAGE,  "a": CLASS_ASSASSIN,  "s": CLASS_SUMMONER,
     }.get(code)
+
 
 def kb_create_class_gate(owner_id: int, cat_index: int, pclass: str | None) -> InlineKeyboardMarkup:
     """
@@ -2799,7 +2835,7 @@ def _filter_items_for_class(code_list: List[str], class_name: Optional[str]) -> 
 
 
 
-def kb_inventory(owner_id: int, u: UserState, page: int) -> InlineKeyboardMarkup:
+def kb_inventory(owner_id: int, u: UserState, page: int = 0) -> InlineKeyboardMarkup:
     rows = []
     total = len(u.inventory)
     start = page * INV_PAGE_SIZE
@@ -2901,12 +2937,7 @@ def equip_from_inventory(u: UserState, inv_idx: int, owner_id: int) -> Tuple[boo
     if not is_item_allowed_for_class(pclass, it.name):
         return False, "Этот предмет не подходит твоему классу"
 
-    slot_key = slot_for_item(it.name)
-    if slot_key == "ring":
-        slot = _pick_ring_slot(u)   # 👈 выбираем реальный слот кольца (в т.ч. для замены)
-    else:
-        slot = slot_key
-
+    slot = resolve_slot_for_item(u, it.name)
 
     if slot == SLOT_WEAPON:
         cur_shield = u.equipment.get(SLOT_GEAR)
@@ -2952,12 +2983,7 @@ def equip_current_item(u: UserState, owner_id: int) -> Tuple[bool, str]:
 
     pclass = get_player_class(owner_id)
 
-    # запрет на щитовые комбинации
-    slot_key = slot_for_item(u.item.name)
-    if slot_key == "ring":
-        slot = _pick_ring_slot(u)
-    else:
-        slot = slot_key
+    slot = resolve_slot_for_item(u, u.item.name)
 
     if slot == SLOT_WEAPON:
         cur_shield = u.equipment.get(SLOT_GEAR)
@@ -3037,17 +3063,18 @@ def _candidate_items_for_slot(u: UserState, slot: str, owner_id: int) -> Tuple[L
 
 
 def equip_from_inventory_to_slot(u: UserState, inv_idx: int, slot: str, owner_id: int) -> Tuple[bool, str]:
-    """Надеть предмет из инвентаря в указанный слот (с обменом с текущим в слоте)."""
     if inv_idx < 0 or inv_idx >= len(u.inventory):
         return False, "Нет такого слота в инвентаре"
 
     it = u.inventory[inv_idx]
+
+    # строго проверяем совместимость с выбранным пользователем слотом
     ok, reason = _can_equip_in_slot(u, it, slot, owner_id)
     if not ok:
-        return False, reason
+        return False, reason or "Этот предмет не подходит этому слоту"
 
+    # всё ок — делаем обмен
     cur = u.equipment.get(slot)
-    # проверка места: если в слоте уже что-то есть — оно вернётся в инвентарь
     need_space = 1 if cur else 0
     if len(u.inventory) - 1 + need_space > u.inv_capacity:
         return False, "Нет места в инвентаре для замены"
@@ -3056,7 +3083,9 @@ def equip_from_inventory_to_slot(u: UserState, inv_idx: int, slot: str, owner_id
     if cur:
         u.inventory.append(cur)
     u.equipment[slot] = chosen
-    return True, f"Надето: {item_label(chosen)}" if not cur else f"Переодето: {item_label(chosen)} ⇄ {item_label(cur)}"
+
+    return True, ("Надето: " + item_label(chosen)) if not cur else \
+                 ("Переодето: " + item_label(chosen) + " ⇄ " + item_label(cur))
 
 
 def equip_from_hand_to_slot(u: UserState, slot: str, owner_id: int) -> Tuple[bool, str]:
@@ -4131,18 +4160,20 @@ def _kb_offer_for_b(initiator_id: int) -> InlineKeyboardMarkup:
 
 def _kb_offer_for_a() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="{TRADE_CB}:cancel")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data=f"{TRADE_CB}:cancel")],
     ])
+
 
 def _kb_pick_main(uid: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📦 Открыть инвентарь", callback_data="{TRADE_CB}:pick:inv")],
-        [InlineKeyboardButton(text="✋ Добавить/убрать из руки", callback_data="{TRADE_CB}:pick:toggle:hand")],
-        [InlineKeyboardButton(text="🧺 Стэки: 🔑 / 🎁 / 📜", callback_data="{TRADE_CB}:pick:stacks")],
-        [InlineKeyboardButton(text="🧹 Очистить выбор", callback_data="{TRADE_CB}:pick:clear")],
-        [InlineKeyboardButton(text="➡️ Далее", callback_data="{TRADE_CB}:pick:next")],
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="{TRADE_CB}:cancel")],
+        [InlineKeyboardButton(text="📦 Открыть инвентарь",       callback_data=f"{TRADE_CB}:pick:inv")],
+        [InlineKeyboardButton(text="✋ Добавить/убрать из руки", callback_data=f"{TRADE_CB}:pick:toggle:hand")],
+        [InlineKeyboardButton(text="🧺 Стэки: 🔑 / 🎁 / 📜",      callback_data=f"{TRADE_CB}:pick:stacks")],
+        [InlineKeyboardButton(text="🧹 Очистить выбор",          callback_data=f"{TRADE_CB}:pick:clear")],
+        [InlineKeyboardButton(text="➡️ Далее",                   callback_data=f"{TRADE_CB}:pick:next")],
+        [InlineKeyboardButton(text="❌ Отменить",                 callback_data=f"{TRADE_CB}:cancel")],
     ])
+
 
 def _kb_pick_stacks(u: "UserState", current_offers: List[Tuple]) -> InlineKeyboardMarkup:
     """
@@ -4161,7 +4192,7 @@ def _kb_pick_stacks(u: "UserState", current_offers: List[Tuple]) -> InlineKeyboa
         have = int(u.stacks.get(name, 0))
         cur = chosen_qty(name)
         label = STACK_LABELS.get(name, name)
-        rows.append([InlineKeyboardButton(text=f"{label}: {cur} из {have}", callback_data="{TRADE_CB}:noop")])
+        rows.append([InlineKeyboardButton(text=f"{label}: {cur} из {have}", callback_data=f"{TRADE_CB}:noop")])
         rows.append([
             InlineKeyboardButton(text="−5", callback_data=f"{TRADE_CB}:pick:stack:{name}:-5"),
             InlineKeyboardButton(text="−1", callback_data=f"{TRADE_CB}:pick:stack:{name}:-1"),
@@ -4170,7 +4201,7 @@ def _kb_pick_stacks(u: "UserState", current_offers: List[Tuple]) -> InlineKeyboa
             InlineKeyboardButton(text="↺ Сброс", callback_data=f"{TRADE_CB}:pick:stack:{name}:0"),
         ])
 
-    rows.append([InlineKeyboardButton(text="⬅ Назад", callback_data="{TRADE_CB}:pick:back")])
+    rows.append([InlineKeyboardButton(text="⬅ Назад", callback_data=f"{TRADE_CB}:pick:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
@@ -4189,24 +4220,25 @@ def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
 
     nav: List[InlineKeyboardButton] = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="« Назад", callback_data="{TRADE_CB}:pick:page:-1"))
+        nav.append(InlineKeyboardButton(text="« Назад", callback_data=f"{TRADE_CB}:pick:page:-1"))
     if end < total:
-        nav.append(InlineKeyboardButton(text="Вперёд »", callback_data="{TRADE_CB}:pick:page:+1"))
+        nav.append(InlineKeyboardButton(text="Вперёд »", callback_data=f"{TRADE_CB}:pick:page:+1"))
     if nav:
         rows.append(nav)
 
-    rows.append([InlineKeyboardButton(text="⬅ Закрыть инвентарь", callback_data="{TRADE_CB}:pick:back")])
+    rows.append([InlineKeyboardButton(text="⬅ Закрыть инвентарь", callback_data=f"{TRADE_CB}:pick:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def _kb_waiting() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="{TRADE_CB}:cancel")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data=f"{TRADE_CB}:cancel")],
     ])
+
 
 def _kb_confirm() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Принять обмен", callback_data="{TRADE_CB}:confirm")],
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="{TRADE_CB}:cancel")],
+        [InlineKeyboardButton(text="✅ Принять обмен", callback_data=f"{TRADE_CB}:confirm")],
+        [InlineKeyboardButton(text="❌ Отменить",      callback_data=f"{TRADE_CB}:cancel")],
     ])
 
 # ---- рендер панели ----
@@ -4840,6 +4872,7 @@ async def callbacks(cq: CallbackQuery):
         owner_id = int(m.group(1))
         slot = m.group(2)
         page = int(m.group(3))
+
         if cq.from_user.id != owner_id:
             await safe_answer(cq, "Эта панель не твоя")
             return
@@ -4848,14 +4881,13 @@ async def callbacks(cq: CallbackQuery):
         u = load_user_state(chat_id, owner_id)
         inv_candidates, hand_candidate = _candidate_items_for_slot(u, slot, owner_id)
 
-    # 🚫 Блокируем любые действия на панели, если у пользователя активная сделка и сейчас ход другого игрока
-    try:
-        if is_user_locked_by_trade(user_id):
-            await safe_answer(cq, "В данный момент идёт обмен: сейчас предмет выбирает другой игрок.")
-            return
-    except Exception:
-        pass
-
+        # 🚫 Блокируем любые действия на панели, если у пользователя активная сделка и сейчас ход другого игрока
+        try:
+            if is_user_locked_by_trade(user_id):
+                await safe_answer(cq, "В данный момент идёт обмен: сейчас предмет выбирает другой игрок.")
+                return
+        except Exception:
+            pass
 
         text = f"Выбери предмет для слота «{slot_display_name(slot)}»:"
         await schedule_edit(
