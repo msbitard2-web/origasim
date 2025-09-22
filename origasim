@@ -354,6 +354,13 @@ def _ensure_log_dir():
     except Exception:
         pass
 
+from html import escape as _h
+
+def _esc(text: str) -> str:
+    # минимальный эскейп для HTML parse_mode
+    return _h(str(text), quote=False)
+
+
 def get_announce_route(src_chat_id: int, *, fallback_topic_id: int | None = None) -> tuple[int, int]:
     """
     Возвращает основное место публикации для чата-источника (локальная публикация).
@@ -735,19 +742,16 @@ def _fmt_damage(dice: Dice) -> str:
     sign = "+" if bonus >= 0 else ""
     return f"{n}D{sides}{sign}{bonus} ({mn}–{mx})"
 
-def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
-    """
-    Вернёт словарь со статами оружия:
-      - 'dice': Dice  (кубики урона)
-      - 'acc':  int   (точность)
-      - 'crit': int   (шанс крит. атаки, %, опционально)
-    Или None, если для предмета статы не заданы.
-    """
-    level = max(0, min(9, int(level)))
+def _weapon_stats_for(name: str, level: int) -> dict | None:
+    st = WEAPON_STATS.get(name, {}).get(level)
+    if not st:
+        return None
 
-    # --- Двуручный меч ---
+    # ⚔️ Двуручный меч: в каждом улучшении активен перк "Убийца людей ур.2"
     if name == TWO_HANDED_SWORD:
-        table_ts: Dict[int, Tuple[Dice, int]] = {
+        st = _apply_two_handed_human_slayer(st)
+
+    return st
             0: ((2, 7,  1),  1),
             1: ((2, 7,  2),  1),
             2: ((2, 7,  3),  2),
@@ -782,6 +786,15 @@ def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
 
     return None
 
+# рядом с другими утилитами для статов
+def _apply_two_handed_human_slayer(st: dict) -> dict:
+    """Бонус 'Убийца людей ур.2' для двуручного меча: +3 к урону (плоско) и +3 к точности."""
+    s = dict(st)  # не мутируем оригинал
+    s["acc"] = int(s.get("acc", 0)) + 3
+    # 'add' — плоская прибавка к урону поверх кубов (см. _dummy_hit)
+    s["add"] = int(s.get("add", 0)) + 3
+    return s
+
 def item_stats_lines(it, viewer_id: int | None = None) -> list[str]:
     """
     Небольшой блок строк со статами предмета (для отображения).
@@ -797,7 +810,7 @@ def item_stats_lines(it, viewer_id: int | None = None) -> list[str]:
 
     st = _weapon_stats_for(it.name, getattr(it, "level", 0))
     if not st:
-        return []
+        return False, "Для этого предмета статы урона пока не заданы."
 
     dmg = _fmt_damage(st["dice"])
     acc = int(st["acc"])
@@ -2182,22 +2195,20 @@ def _dummy_hit(u: UserState) -> tuple[bool, str]:
     if not weap:
         return False, "Оружие не найдено: возьмите в руку или экипируйте."
 
+    # внутри _dummy_hit(u) (или аналогичного места, где считаешь удар)
     st = _weapon_stats_for(weap.name, getattr(weap, "level", 0))
     if not st:
         return False, "Для этого предмета статы урона пока не заданы."
 
-    # урон
-    dmg = roll_damage(st["dice"])
+    base = roll_damage(st["dice"])
+    dmg  = base + int(st.get("add", 0))  # ← сюда прилетит +3 от «Убийца людей ур.2»
 
-    # крит с отображением (без модификации урона)
-    crit_flag = False
-    try:
-        crit_chance = int(st.get("crit", 0))
-        if crit_chance > 0:
-            if random.randint(1, 100) <= crit_chance:
-                crit_flag = True
-                # Если позже понадобится множитель:
-                # dmg = int(round(dmg * 2))  # например, x2
+    # крит (если у тебя реализован):
+    crit_chance = int(st.get("crit_chance", 0))
+    is_crit = random.randint(1, 100) <= crit_chance
+    if is_crit:
+        dmg = _apply_crit(dmg, st)  # твоя логика крита (множитель/прибавка)
+
     except Exception:
         pass
 
@@ -4268,6 +4279,94 @@ GRANT_CODES.update({
     "soul_wings":    ("equip", SOUL_WINGS),
     "cloak_protect": ("equip", CLOAK_OF_PROTECTION),
 })
+
+# ---------- АДМИН: помощь по GRANT ----------
+def _grant_help_text() -> str:
+    uniques, equips, rings, stacks = [], [], [], []
+    for alias, (kind, item_name) in sorted(GRANT_CODES.items()):
+        title = _esc(item_name)
+        a = _esc(alias)
+        if kind == "stack":
+            stacks.append((a, title)); continue
+        if alias.startswith("u_"):
+            uniques.append((a, title))
+        elif alias.startswith("r_"):
+            rings.append((a, title))
+        else:
+            equips.append((a, title))
+
+    def block(title: str, items):
+        if not items: return ""
+        lines = [f"— {title} —"]
+        for a, t in items:
+            lines.append(f"• <code>{a}</code> — {t}")
+        return "\n".join(lines)
+
+    parts = [
+        "🛠 Доступные алиасы для /grant",
+        block("УНИКАЛЬНЫЕ", uniques),
+        block("ЭКИПИРОВКА", equips),
+        block("КОЛЬЦА", rings),
+        block("СТЭКИ", stacks),
+        "\nПримеры:\n"
+        "• <code>/grant @user u_dhal 5</code> — выдать «Дамасская алебарда +5»\n"
+        "• <code>/grant @user chest 3</code> — выдать 3× Золотой сундук",
+    ]
+    return "\n\n".join([p for p in parts if p])
+
+
+# Хендлер: /grant_help (только админам/привилегированным)
+@router.message(Command("grant_help"))
+async def cmd_grant_help(message: Message):
+    try:
+        if not _is_privileged(message.from_user.id):
+            await message.reply("Недоступно.", disable_web_page_preview=True)
+            return
+    except Exception:
+        # на всякий случай, если нет функции — считаем закрытой командой
+        await message.reply("Недоступно.", disable_web_page_preview=True)
+        return
+
+    await message.reply(_grant_help_text(), disable_web_page_preview=True)
+
+
+# ---- GRANT: уникальные предметы (админ-доступ), выдаются как equip ----
+def _const_or_str(sym_name: str, fallback_title: str):
+    # Возвращает значение одноимённой константы, если она определена; иначе строковый тайтл
+    if sym_name in globals() and isinstance(globals()[sym_name], str):
+        return globals()[sym_name]
+    return fallback_title
+
+GRANT_CODES.update({
+    # Имена алиасов сделаны короткими и однозначными
+    # Если у тебя уже есть соответствующие константы — впишут их.
+    # Если нет — пойдут «чистые строки», что тоже ок для ItemState.
+
+    # Крис
+    "kris":    ("equip", _const_or_str("KRIS", "Крис")),
+
+    # Меч правосудия
+    "justice": ("equip", _const_or_str("SWORD_OF_JUSTICE", "Меч правосудия")),
+
+    # Скипетр жреца
+    "priest":  ("equip", _const_or_str("PRIEST_SCEPTER", "Скипетр жреца")),
+
+    # Композитный лук
+    "compbow": ("equip", _const_or_str("COMPOSITE_BOW", "Композитный лук")),
+
+    # Орб воды
+    "orb_water": ("equip", _const_or_str("WATER_ORB", "Орб воды")),
+
+    # Доспех Ифрита
+    "ifrit_arm": ("equip", _const_or_str("IFRIT_ARMOR", "Доспех Ифрита")),
+
+    # Доспех энергии Ифрита
+    "ifrit_energy": ("equip", _const_or_str("IFRIT_ENERGY_ARMOR", "Доспех энергии Ифрита")),
+
+    # Легкий доспех Ифрита
+    "ifrit_light": ("equip", _const_or_str("IFRIT_LIGHT_ARMOR", "Легкий доспех Ифрита")),
+})
+
 
 from html import escape as _htmlesc
 
