@@ -16,6 +16,7 @@ from pathlib import Path
 from datetime import datetime
 import json as _json
 import re
+from types import SimpleNamespace
 
 # --- .env загрузка ---
 from dotenv import load_dotenv  # <-- ВНЕ функции, чтобы было доступно ниже
@@ -324,6 +325,12 @@ if _admin_env:
         ADMIN_IDS = {int(x) for x in _admin_env.split(",") if x.strip()}
     except ValueError:
         log.warning("ADMIN_IDS задан криво. Ожидаю числа через запятую.")
+
+# Кто может видеть скрытые боевые статы / тест урона
+TESTER_IDS: set[int] = set()  # при желании наполни или читай из env
+def _is_privileged(user_id: int) -> bool:
+    return (user_id in ADMIN_IDS) or (user_id in TESTER_IDS)
+
 
 HUB_CHAT_ID  = int(os.getenv("HUB_CHAT_ID", "0"))        # -100xxxxxxxxxx
 HUB_TOPIC_ID = int(os.getenv("HUB_TOPIC_ID", "0"))        # message_thread_id или 0
@@ -711,6 +718,100 @@ EQUIP_CONFIG = {
     },
 }
 
+
+# ===== СТАТЫ ОРУЖИЯ =====
+from typing import Optional, Tuple, Dict
+
+# dice = (кол-во_кубов, грани, бонус)
+Dice = Tuple[int, int, int]
+
+def _damage_range(dice: Dice) -> Tuple[int, int]:
+    n, sides, bonus = dice
+    return n*1 + bonus, n*sides + bonus
+
+def _fmt_damage(dice: Dice) -> str:
+    n, sides, bonus = dice
+    mn, mx = _damage_range(dice)
+    sign = "+" if bonus >= 0 else ""
+    return f"{n}D{sides}{sign}{bonus} ({mn}–{mx})"
+
+def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
+    """
+    Вернёт словарь со статами оружия:
+      - 'dice': Dice  (кубики урона)
+      - 'acc':  int   (точность)
+      - 'crit': int   (шанс крит. атаки, %, опционально)
+    Или None, если для предмета статы не заданы.
+    """
+    level = max(0, min(9, int(level)))
+
+    # --- Двуручный меч ---
+    if name == TWO_HANDED_SWORD:
+        table_ts: Dict[int, Tuple[Dice, int]] = {
+            0: ((2, 7,  1),  1),
+            1: ((2, 7,  2),  1),
+            2: ((2, 7,  3),  2),
+            3: ((2, 7,  5),  3),
+            4: ((2, 8,  7),  4),
+            5: ((2, 9,  9),  6),
+            6: ((2,11, 11),  8),
+            7: ((2,13, 14), 10),
+            8: ((3,12, 14), 12),
+            9: ((4,12, 14), 14),
+        }
+        dice, acc = table_ts[level]
+        return {"dice": dice, "acc": acc}
+
+    # --- Адские катары ---
+    if name == HELL_KATARS:
+        # level: ((dice), acc, crit%)
+        table_hk: Dict[int, Tuple[Dice, int, int]] = {
+            0: ((2, 7,  0),  1, 24),
+            1: ((2, 7,  1),  2, 27),
+            2: ((2, 7,  2),  3, 30),
+            3: ((2, 7,  3),  4, 33),
+            4: ((2, 8,  5),  6, 36),
+            5: ((2, 9,  7),  8, 39),
+            6: ((2,10,  9), 11, 42),
+            7: ((2,11, 11), 13, 45),
+            8: ((2,12, 13), 15, 48),
+            9: ((3,12, 13), 17, 51),
+        }
+        dice, acc, crit = table_hk[level]
+        return {"dice": dice, "acc": acc, "crit": crit}
+
+    return None
+
+def item_stats_lines(it, viewer_id: int | None = None) -> list[str]:
+    """
+    Небольшой блок строк со статами предмета (для отображения).
+    Статы видны только привилегированным (админам/тестерам).
+    """
+    # если указан viewer_id и он НЕ привилегирован — скрываем статы
+    try:
+        if viewer_id is not None and not _is_privileged(viewer_id):
+            return []
+    except Exception:
+        # на всякий случай, если _is_privileged недоступен — не светим статы
+        return []
+
+    st = _weapon_stats_for(it.name, getattr(it, "level", 0))
+    if not st:
+        return []
+
+    dmg = _fmt_damage(st["dice"])
+    acc = int(st["acc"])
+    lines = [f"Урон: {dmg}", f"Точность: {acc}"]
+    if "crit" in st:
+        lines.append(f"Крит. шанс: {int(st['crit'])}%")
+    return lines
+
+import random
+def roll_damage(dice: Dice) -> int:
+    n, sides, bonus = dice
+    return sum(random.randint(1, sides) for _ in range(n)) + bonus
+
+
 EQUIP_CONFIG.update({
     BATTLE_AXE: {
         "normal":  {1:100, 2:100, 3:100, 4:33, 5:33, 6:33, 7:20, 8:16, 9:14},
@@ -912,6 +1013,50 @@ NOTIFY_RINGS = {
     RING_STR_HIGH,  RING_AGI_HIGH,  RING_INT_HIGH,      # Высокие
     RING_BRAVERY, RING_DESTRUCTION, RING_RAGE           # смелость/разрушение/гнева
 }
+
+# ---------- УВЕДОМЛЕНИЯ: уникальные предметы (с любого уровня) ----------
+# Работает и по строковым именам, и по константам, если они объявлены.
+
+_UNIQUE_NAMES_RU = {
+    "Дамасская алебарда",
+    "Меч Ифрита",
+    "Джамадхары убийцы",
+    "Крис",
+    "Меч правосудия",
+    "Скипетр жреца",
+    "Композитный лук",
+    "Орб воды",
+    "Доспех Ифрита",
+    "Доспех энергии Ифрита",
+    "Легкий доспех Ифрита",
+}
+
+# Попытка подхватить те же предметы по вашим константам, если они есть.
+def _collect_unique_item_names() -> set[str]:
+    names = set(_UNIQUE_NAMES_RU)
+    g = globals()
+    for const in [
+        "DAMASCUS_HALBERD",
+        "IFRIT_SWORD",
+        "BLOOD_JAMADHARS",  # Джамадхары убийцы
+        "KRIS",
+        "JUSTICE_SWORD",
+        "PRIEST_SCEPTER",
+        "COMPOSITE_BOW",
+        "WATER_ORB",
+        "IFRIT_ARMOR",
+        "IFRIT_ENERGY_ARMOR",
+        "IFRIT_LIGHT_ARMOR",
+    ]:
+        val = g.get(const)
+        if isinstance(val, str) and val:
+            names.add(val)
+    return names
+
+UNIQUE_ITEMS_NOTIFY: set[str] = _collect_unique_item_names()
+
+def is_unique_item(name: str) -> bool:
+    return name in UNIQUE_ITEMS_NOTIFY
 
 
 # Веса по рангам (можно подкрутить под себя)
@@ -1157,19 +1302,71 @@ CLASSLESS_CATEGORIES = {"Кольца"}
 
 # запрещённые сочетания щита с конкретным оружием
 KNIGHT_NO_SHIELD_WEAPONS = {HALBERD, DAMASCUS_HALBERD}
-RANGER_NO_SHIELD_WEAPONS = {ELF_BOW}
-SUMMONER_NO_SHIELD_WEAPONS = {ORB_SUMMONER, ORB_ZEPHYROS}
+RANGER_NO_SHIELD_WEAPONS = {ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW, GNOME_GUN}
+SUMMONER_NO_SHIELD_WEAPONS = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB}
 
-def _shield_combo_allowed(class_name: Optional[str], weapon_name: Optional[str]) -> bool:
-    if not class_name or not weapon_name:
+# общий пул «явно двуручного/несовместимого со щитом» оружия
+TWO_HANDED_OR_SHIELD_FORBIDDEN = {
+    HALBERD, DAMASCUS_HALBERD,            # алебарды
+    TWO_HANDED_SWORD,                     # двуручный меч
+    ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW,   # луки
+    GNOME_GUN,                            # ружьё
+    ORB_SUMMONER, ORB_ZEPHYROS,           # орбы
+}
+
+def _shield_combo_allowed(pclass: Optional[str], weapon_name: str) -> bool:
+    """
+    Можно ли носить ЛЮБОЙ щит вместе с заданным оружием для конкретного класса.
+    Сначала общая двуручность, затем класс-специфика.
+    """
+    if not weapon_name:
         return True
-    if class_name == CLASS_KNIGHT and weapon_name in KNIGHT_NO_SHIELD_WEAPONS:
+
+    # 1) Общий запрет: двуручка/орбы/луки/ружьё не сочетаются со щитом
+    if weapon_name in TWO_HANDED_OR_SHIELD_FORBIDDEN:
         return False
-    if class_name == CLASS_RANGER and weapon_name in RANGER_NO_SHIELD_WEAPONS:
+
+    # 2) Класс-специфика (если появятся обходы общего набора)
+    if pclass == CLASS_KNIGHT and weapon_name in KNIGHT_NO_SHIELD_WEAPONS:
         return False
-    if class_name == CLASS_SUMMONER and weapon_name in SUMMONER_NO_SHIELD_WEAPONS:
+    if pclass == CLASS_RANGER and weapon_name in RANGER_NO_SHIELD_WEAPONS:
         return False
+    if pclass == CLASS_SUMMONER and weapon_name in SUMMONER_NO_SHIELD_WEAPONS:
+        return False
+
     return True
+
+def _gear_combo_allowed(pclass: Optional[str], weapon_name: Optional[str], gear_name: str) -> bool:
+    """
+    Можно ли носить предмет из слота 'gear' с текущим оружием.
+    - Рыцарь с ЛЮБОЙ алебардой: нельзя НИЧЕГО из gear (щит/браслеты и пр.).
+    - Для щитов проверяем через _shield_combo_allowed.
+    - Иначе по умолчанию можно.
+    """
+    # полный запрет для рыцаря с алебардой на всё снаряжение (твое правило сохраняю)
+    if pclass == CLASS_KNIGHT and (weapon_name in {HALBERD, DAMASCUS_HALBERD}):
+        return False
+
+    # если это щит — применяем строгую проверку сочетаемости
+    if gear_name in {SHIELD, GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD}:
+        return _shield_combo_allowed(pclass, weapon_name or "")
+
+    # браслеты и прочее gear — можно, если не попали под запрет выше
+    return True
+
+def validate_gear_with_weapon(pclass: Optional[str], weapon: Optional["ItemState"], gear: "ItemState") -> Optional[str]:
+    """
+    Вернёт текст ошибки, если gear нельзя носить с текущим оружием, иначе None.
+    """
+    wname = weapon.name if weapon else None
+    if not _gear_combo_allowed(pclass, wname, gear.name):
+        # более информативное сообщение
+        if gear.name in {SHIELD, GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD}:
+            return "Этот щит нельзя носить с выбранным оружием."
+        return "Этот предмет нельзя носить с текущим оружием."
+    return None
+
+
 
 def items_to_unequip_for_class(u: UserState, new_class: Optional[str], *, drop_all: bool) -> List[Tuple[str, ItemState]]:
     to_drop: List[Tuple[str, ItemState]] = []
@@ -1185,11 +1382,31 @@ def items_to_unequip_for_class(u: UserState, new_class: Optional[str], *, drop_a
 
     if not drop_all:
         weapon = u.equipment.get(SLOT_WEAPON)
-        shield = u.equipment.get(SLOT_GEAR)
-        if weapon and shield and shield.name == SHIELD and not _shield_combo_allowed(new_class, weapon.name):
-            if (SLOT_GEAR, shield) not in to_drop:
-                to_drop.append((SLOT_GEAR, shield))
+        gear   = u.equipment.get(SLOT_GEAR)
+        if weapon and gear:
+            # Универсальная проверка совместимости оружия и ЛЮБОГО "gear"
+            if not _gear_combo_allowed(new_class, weapon.name, gear.name):
+                if (SLOT_GEAR, gear) not in to_drop:
+                    to_drop.append((SLOT_GEAR, gear))
     return to_drop
+
+def _find_active_weapon(u: "UserState"):
+    """Отдаёт предмет-оружие: сначала из руки, иначе любой экипированный,
+    для которого есть статы урона. None если не найдено."""
+    def is_weapon(it) -> bool:
+        if not (it and getattr(it, "alive", True)):
+            return False
+        return _weapon_stats_for(it.name, getattr(it, "level", 0)) is not None
+
+    # приоритет — то, что в руке
+    if is_weapon(getattr(u, "item", None)):
+        return u.item
+
+    # иначе — первый подходящий из экипировки
+    for it in (u.equipment or {}).values():
+        if is_weapon(it):
+            return it
+    return None
 
 
 def is_valid_class(name: Optional[str]) -> bool:
@@ -1442,6 +1659,15 @@ def _is_ring(name: str) -> bool:
     }
 
 def is_item_allowed_for_class(class_name: Optional[str], item_name: str) -> bool:
+    # --- приоритетные правила: выполняются раньше общей логики ---
+    # Джамадхары убийцы — только для Ассасина
+    if item_name == JAMADHARS:
+        return class_name == CLASS_ASSASSIN
+
+    # Меч Ифрита — Рыцарь, Рейнджер, Маг, Призыватель
+    if item_name == IFRIT_SWORD:
+        return class_name in {CLASS_KNIGHT, CLASS_RANGER, CLASS_MAGE, CLASS_SUMMONER}
+
     # Без выбранного класса показываем всё
     if not class_name:
         return True
@@ -1775,6 +2001,9 @@ def _initial_plus_for_template(name: str) -> int:
     if _is_armorish(name) or _is_cloak(name): return 2
     return 0
 
+def _is_halberd(name: Optional[str]) -> bool:
+    return name in {HALBERD, DAMASCUS_HALBERD}
+
 def initial_level_for(template_name: str) -> int:
     return _initial_plus_for_template(template_name)
 
@@ -1900,6 +2129,115 @@ class ItemState:
     name: str = HALBERD
     level: int = 0
     alive: bool = True
+
+# ---------- ТЕСТОВЫЙ МОНСТР (манекен) ----------
+
+from dataclasses import dataclass
+from typing import Dict, Tuple, Optional, List
+
+@dataclass
+class DummyState:
+    hp: int = 100
+    max_hp: int = 100
+    armor: int = 0        # плоское снижение урона
+    evasion: int = 0      # уклонение (пока не используем, зарезервировано)
+    total_hits: int = 0
+    total_damage: int = 0
+    last_rolls: List[int] = None  # последние N бросков
+    def __post_init__(self):
+        if self.last_rolls is None:
+            self.last_rolls = []
+
+def _ensure_dummy(u: UserState):
+    # создаём контейнер манекена, если нет
+    if not hasattr(u, "dummy") or u.dummy is None:
+        # любой простой контейнер с нужными полями — используйте свой тип, если он есть
+        u.dummy = SimpleNamespace(hp=100, max_hp=100, last_hit=None)
+    else:
+        d = u.dummy
+        # гарантируем наличие нужных атрибутов
+        if not hasattr(d, "max_hp"):
+            d.max_hp = max(getattr(d, "hp", 100), 1)
+        if not hasattr(d, "hp"):
+            d.hp = d.max_hp
+        if not hasattr(d, "last_hit"):
+            d.last_hit = None
+    return u.dummy
+
+
+def _dummy_reset(u: UserState, hp: int | None = None):
+    d = _ensure_dummy(u)
+    d.max_hp = max(1, hp if hp is not None else d.max_hp)
+    d.hp = d.max_hp
+    d.last_hit = None  # ← сброс последнего удара
+
+
+def _dummy_hit(u: UserState) -> tuple[bool, str]:
+    """
+    Один удар по манекену.
+    Показывает «⚡️Крит!» в тексте, если сработал шанс крит. атаки оружия.
+    Возвращает (ok, msg).
+    """
+    weap = _find_active_weapon(u)
+    if not weap:
+        return False, "Оружие не найдено: возьмите в руку или экипируйте."
+
+    st = _weapon_stats_for(weap.name, getattr(weap, "level", 0))
+    if not st:
+        return False, "Для этого предмета статы урона пока не заданы."
+
+    # урон
+    dmg = roll_damage(st["dice"])
+
+    # крит с отображением (без модификации урона)
+    crit_flag = False
+    try:
+        crit_chance = int(st.get("crit", 0))
+        if crit_chance > 0:
+            if random.randint(1, 100) <= crit_chance:
+                crit_flag = True
+                # Если позже понадобится множитель:
+                # dmg = int(round(dmg * 2))  # например, x2
+    except Exception:
+        pass
+
+    d = _ensure_dummy(u)
+    d.hp = max(0, d.hp - dmg)
+
+    # сохраним «последний удар» так, чтобы было видно крит
+    d.last_hit = f"{dmg} ⚡️Крит!" if crit_flag else str(dmg)
+
+    msg = f"Удар: {dmg}{' ⚡️Крит!' if crit_flag else ''}. Осталось HP: {d.hp}/{d.max_hp}"
+    if d.hp <= 0:
+        msg += " (манекен повержен)"
+    return True, msg
+
+
+
+def _dummy_panel_text(name: str, u: UserState, owner_id: int) -> str:
+    d = _ensure_dummy(u)
+    last = getattr(d, "last_hit", None)
+    return (
+        "Экипировка:\n"
+        + _equipment_summary(u, viewer_id=owner_id)
+        + "\n\n🧱 Тестовый манекен\n"
+        + f"HP: {d.hp}/{d.max_hp}\n"
+        + (f"Последний удар: {last}\n" if last is not None else "")
+    )
+
+
+
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+def kb_dummy(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
+    d = _ensure_dummy(u)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🗡 Ударить",      callback_data=f"u:{owner_id}:dummy:hit")],
+        [InlineKeyboardButton(text="🗡×10 Авто",     callback_data=f"u:{owner_id}:dummy:auto10")],
+        [InlineKeyboardButton(text="🔄 Сбросить HP", callback_data=f"u:{owner_id}:dummy:reset")],
+        [InlineKeyboardButton(text="⬅ К экипировке", callback_data=f"u:{owner_id}:gear:open")],
+    ])
+
 
 @dataclass
 class UserState:
@@ -2029,6 +2367,31 @@ def _user_help_text() -> str:
         "/trade_cancel — отменить активную сделку\n"
         "/toplvl — глобальный топ по уровню\n"
     )
+
+# --- системное меню бота (показывается по кнопке "Меню") ---
+def _user_bot_commands() -> list[BotCommand]:
+    return [
+        BotCommand(command="start",        description="Запуск и краткая справка"),
+        BotCommand(command="help",         description="Список команд и описание"),
+        BotCommand(command="nick",         description="Установить ник: /nick НИК"),
+        BotCommand(command="class",        description="Выбор/смена класса"),
+        BotCommand(command="forge",        description="Открыть панель с кнопками"),
+        BotCommand(command="create",       description="Выбрать и создать предмет"),
+        BotCommand(command="gear",         description="Экран экипировки"),
+        BotCommand(command="trade",        description="Обмен: /trade НИК"),
+        BotCommand(command="trade_cancel", description="Отменить текущий обмен"),
+        BotCommand(command="toplvl",       description="Топ игроков по уровню"),
+    ]
+
+async def setup_global_user_menu(bot: Bot):
+    """
+    Ставим ОДНО глобальное меню для всех пользователей.
+    Никаких скоупов Chat/ChatMember/Users — чтобы у админов не подменялось.
+    """
+    try:
+        await bot.set_my_commands(_user_bot_commands())
+    except Exception as e:
+        log.warning("set_my_commands (default) failed: %s", e)
 
 
 def load_user_state(chat_id: int, user_id: int) -> UserState:
@@ -2895,22 +3258,24 @@ def kb_inventory_confirm_drop(owner_id: int, idx: int, page: int) -> InlineKeybo
         ]
     ])
 
-def kb_broken(owner_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✨ Получить новый", callback_data=f"u:{owner_id}:getnew")],
-        [InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")],
-        [InlineKeyboardButton(text="📦 Инвентарь", callback_data=f"u:{owner_id}:inv:open:0")],
-    ])
+def kb_broken(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
+    rows = []
+    base = u.last_item_template
+    if base and not is_unique_item(base):
+        rows.append([InlineKeyboardButton(text=f"Создать такой же", callback_data=f"u:{owner_id}:getnewtmpl")])
+    rows.append([InlineKeyboardButton(text="⬅ Панель", callback_data=f"u:{owner_id}:st")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+# наверху файла убедись, что есть:
+from typing import Optional
 
-def kb_equipment(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
+def kb_equipment(owner_id: int, u: UserState, viewer_id: Optional[int] = None) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
         label = SLOT_LABELS.get(slot, slot)
         text = f"{label}: {item_label(it) if it else '—'}"
-        # по клику откроется выбор подходящих предметов для ЭТОГО слота
         rows.append([
             InlineKeyboardButton(
                 text=text,
@@ -2928,9 +3293,22 @@ def kb_equipment(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
                     callback_data=f"u:{owner_id}:gear:choose:{slot}:0"
                 ),
             ])
-    rows.append([InlineKeyboardButton(text="⬅ Вернуться к панели", callback_data=f"u:{owner_id}:back")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
+    # Показ «Манекена».
+    # Если хочешь оставить манекен только для привилегированных — оставь условие как ниже.
+    # Если для всех — просто убери весь if и добавляй кнопку всегда.
+    if viewer_id is not None and _is_privileged(viewer_id):
+        rows.append([InlineKeyboardButton(
+            text="🧱 Манекен (тест ударов)",
+            callback_data=f"u:{owner_id}:dummy:open"
+        )])
+
+    rows.append([InlineKeyboardButton(
+        text="⬅ Вернуться к панели",
+        callback_data=f"u:{owner_id}:back"
+    )])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _pick_ring_slot(u: UserState) -> str:
@@ -2942,6 +3320,9 @@ def _pick_ring_slot(u: UserState) -> str:
     # …иначе заменяем первое
     return SLOT_RING1
 
+
+# --- набор всех щитов для единообразной проверки
+SHIELD_NAMES = {SHIELD, GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD}
 
 def equip_from_inventory(u: UserState, inv_idx: int, owner_id: int) -> Tuple[bool, str]:
     if inv_idx < 0 or inv_idx >= len(u.inventory):
@@ -2955,21 +3336,29 @@ def equip_from_inventory(u: UserState, inv_idx: int, owner_id: int) -> Tuple[boo
         return False, "Этот предмет не подходит твоему классу"
 
     slot = resolve_slot_for_item(u, it.name)
-
-    if slot == SLOT_WEAPON:
-        cur_shield = u.equipment.get(SLOT_GEAR)
-        if cur_shield and cur_shield.name == SHIELD and not _shield_combo_allowed(pclass, it.name):
-            return False, "Этот класс не может носить выбранное оружие вместе со щитом"
-    if slot == SLOT_GEAR and it.name == SHIELD:
-        cur_weapon = u.equipment.get(SLOT_WEAPON)
-        if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
-            return False, "Этот класс не может носить щит с выбранным оружием"
     if not slot:
         return False, "Этот предмет нельзя надеть"
 
+    # Комбо-ограничения
+    if slot == SLOT_WEAPON:
+        cur_gear = u.equipment.get(SLOT_GEAR)
+        if cur_gear and cur_gear.name in SHIELD_NAMES and not _shield_combo_allowed(pclass, it.name):
+            return False, "Это оружие нельзя носить вместе со щитом"
+        # спец-правило: рыцарь + алебарда → никакого gear
+        if pclass == CLASS_KNIGHT and _is_halberd(it.name):
+            if u.equipment.get(SLOT_GEAR) is not None:
+                return False, "Рыцарь с алебардой не может носить снаряжение"
+
+    if slot == SLOT_GEAR and it.name in SHIELD_NAMES:
+        cur_weapon = u.equipment.get(SLOT_WEAPON)
+        if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
+            return False, "Щит нельзя носить с выбранным оружием"
+        # спец-правило: рыцарь + алебарда → никакого gear
+        if pclass == CLASS_KNIGHT and cur_weapon and _is_halberd(cur_weapon.name):
+            return False, "Рыцарь с алебардой не может носить снаряжение"
+
     cur = u.equipment.get(slot)
     need_space = 1 if cur else 0
-    # если меняем предмет ↔ из инвентаря — нетто по местам 0, проверка корректна
     if len(u.inventory) - 1 + need_space > u.inv_capacity:
         return False, "Нет места в инвентаре для замены"
 
@@ -2979,18 +3368,6 @@ def equip_from_inventory(u: UserState, inv_idx: int, owner_id: int) -> Tuple[boo
     u.equipment[slot] = chosen
     return True, f"Надето: {item_label(chosen)}" if not cur else f"Переодето: {item_label(chosen)} ⇄ {item_label(cur)}"
 
-def unequip_to_inventory(u: UserState, slot_name: Optional[str]) -> Tuple[bool, str]:
-    if not slot_name or slot_name not in u.equipment:
-        return False, "Неизвестный слот"
-    it = u.equipment.get(slot_name)
-    if not it:
-        return False, "В этом слоте ничего нет"
-    if len(u.inventory) >= u.inv_capacity:
-        return False, "Инвентарь полон"
-    u.equipment[slot_name] = None
-    u.inventory.append(it)
-    return True, f"Снят: {item_label(it)}"
-
 
 def equip_current_item(u: UserState, owner_id: int) -> Tuple[bool, str]:
     if u.item is None:
@@ -2999,34 +3376,43 @@ def equip_current_item(u: UserState, owner_id: int) -> Tuple[bool, str]:
         return False, "Сломанный предмет нельзя надеть"
 
     pclass = get_player_class(owner_id)
-
     slot = resolve_slot_for_item(u, u.item.name)
-
-    if slot == SLOT_WEAPON:
-        cur_shield = u.equipment.get(SLOT_GEAR)
-        if cur_shield and cur_shield.name == SHIELD and not _shield_combo_allowed(pclass, u.item.name):
-            return False, "Этот класс не может носить выбранное оружие вместе со щитом"
-    if slot == SLOT_GEAR and u.item.name == SHIELD:
-        cur_weapon = u.equipment.get(SLOT_WEAPON)
-        if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
-            return False, "Этот класс не может носить щит с выбранным оружием"
-    if not is_item_allowed_for_class(pclass, u.item.name):
-        return False, "Этот предмет не подходит твоему классу"
-   
     if not slot:
         return False, "Этот предмет нельзя надеть"
+
+    if not is_item_allowed_for_class(pclass, u.item.name):
+        return False, "Этот предмет не подходит твоему классу"
+
+    if slot == SLOT_WEAPON:
+        cur_gear = u.equipment.get(SLOT_GEAR)
+        if pclass == CLASS_KNIGHT and _is_halberd(u.item.name):
+            if cur_gear is not None:
+                return False, "Рыцарь с алебардой не может носить снаряжение"
+        if cur_gear and cur_gear.name in SHIELD_NAMES and not _shield_combo_allowed(pclass, u.item.name):
+            return False, "Это оружие нельзя носить вместе со щитом"
+
+    if slot == SLOT_GEAR:
+        cur_weapon = u.equipment.get(SLOT_WEAPON)
+        if pclass == CLASS_KNIGHT and cur_weapon and _is_halberd(cur_weapon.name):
+            return False, "Рыцарь с алебардой не может носить снаряжение"
+        if u.item.name in SHIELD_NAMES:
+            if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
+                return False, "Щит нельзя носить с выбранным оружием"
+
     u.last_item_template = u.item.name
     putting_on = u.item
     cur_in_slot = u.equipment.get(slot)
     u.equipment[slot] = putting_on
     u.item = cur_in_slot
+
     if cur_in_slot:
         return True, f"Переодето: {item_label(putting_on)} ⇄ {item_label(cur_in_slot)}"
     else:
         return True, f"Надето: {item_label(putting_on)}"
 
+
 def _can_equip_in_slot(u: UserState, it: ItemState, slot: str, owner_id: int) -> Tuple[bool, str]:
-    """Проверяет: подходит ли предмет для слота и класса + ограничения со щитом."""
+    """Проверяет: подходит ли предмет для слота и класса + ограничения со щитом и «рыцарь+алебарда»."""
     if not it or not it.alive:
         return False, "Сломанный или пустой предмет"
 
@@ -3034,26 +3420,31 @@ def _can_equip_in_slot(u: UserState, it: ItemState, slot: str, owner_id: int) ->
     if not is_item_allowed_for_class(pclass, it.name):
         return False, "Этот предмет не подходит твоему классу"
 
-    # Проверка соответствия слоту
+    # Соответствие слоту
     item_slot = slot_for_item(it.name)
-    if item_slot == "ring":
+    if item_slot == SLOT_RING:
         if slot not in (SLOT_RING1, SLOT_RING2):
             return False, "Кольцо можно надеть только в слот кольца"
     else:
         if item_slot != slot:
             return False, "Этот предмет не подходит этому слоту"
 
-    # Комбо-ограничения щита
-    # если надеваем оружие — смотрим текущий щит
+    # Комбо-ограничения
     if slot == SLOT_WEAPON:
-        cur_shield = u.equipment.get(SLOT_GEAR)
-        if cur_shield and cur_shield.name == SHIELD and not _shield_combo_allowed(pclass, it.name):
+        cur_gear = u.equipment.get(SLOT_GEAR)
+        if pclass == CLASS_KNIGHT and _is_halberd(it.name):
+            if cur_gear is not None:
+                return False, "Рыцарь с алебардой не может носить снаряжение"
+        if cur_gear and cur_gear.name in SHIELD_NAMES and not _shield_combo_allowed(pclass, it.name):
             return False, "Нельзя носить это оружие вместе со щитом"
-    # если надеваем щит — смотрим текущее оружие
-    if slot == SLOT_GEAR and it.name == SHIELD:
+
+    if slot == SLOT_GEAR:
         cur_weapon = u.equipment.get(SLOT_WEAPON)
-        if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
-            return False, "Нельзя носить щит с этим оружием"
+        if pclass == CLASS_KNIGHT and cur_weapon and _is_halberd(cur_weapon.name):
+            return False, "Рыцарь с алебардой не может носить снаряжение"
+        if it.name in SHIELD_NAMES:
+            if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
+                return False, "Нельзя носить щит с этим оружием"
 
     return True, ""
 
@@ -3079,30 +3470,57 @@ def _candidate_items_for_slot(u: UserState, slot: str, owner_id: int) -> Tuple[L
     return inv_candidates, hand_ok
 
 
-def equip_from_inventory_to_slot(u: UserState, inv_idx: int, slot: str, owner_id: int) -> Tuple[bool, str]:
-    if inv_idx < 0 or inv_idx >= len(u.inventory):
-        return False, "Нет такого слота в инвентаре"
+def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_id: int) -> tuple[bool, str]:
+    if not (0 <= inv_idx < len(u.inventory)):
+        return False, "Нет такого слота инвентаря"
 
-    it = u.inventory[inv_idx]
+    new_item = u.inventory[inv_idx]
+    # тут проверь совместимость new_item со слотом...
 
-    # строго проверяем совместимость с выбранным пользователем слотом
-    ok, reason = _can_equip_in_slot(u, it, slot, owner_id)
-    if not ok:
-        return False, reason or "Этот предмет не подходит этому слоту"
+    old = u.equipment.get(slot)
+    # если в слоте уже что-то есть — нужно место под старый предмет
+    if old is not None and len(u.inventory) >= u.inv_capacity:
+        return False, "Не хватает места в инвентаре для замены"
 
-    # всё ок — делаем обмен
-    cur = u.equipment.get(slot)
-    need_space = 1 if cur else 0
-    if len(u.inventory) - 1 + need_space > u.inv_capacity:
-        return False, "Нет места в инвентаре для замены"
+    # снимаем старый (если был)
+    if old is not None:
+        u.inventory.append(old)
 
-    chosen = u.inventory.pop(inv_idx)
-    if cur:
-        u.inventory.append(cur)
-    u.equipment[slot] = chosen
+    # ставим новый из инвентаря в слот
+    u.equipment[slot] = new_item
+    u.inventory.pop(inv_idx)
 
-    return True, ("Надето: " + item_label(chosen)) if not cur else \
-                 ("Переодето: " + item_label(chosen) + " ⇄ " + item_label(cur))
+    return True, f"Надето: {item_label(new_item)}"
+
+
+# ---- снять экипировку в инвентарь ----
+def unequip_to_inventory(u: "UserState", slot: str) -> tuple[bool, str]:
+    """
+    Снимает предмет из слота экипировки в инвентарь.
+    Возвращает (ok, msg).
+    """
+    if not slot:
+        return False, "Не указан слот"
+
+    # проверим, что слот существует в структуре экипировки
+    try:
+        current = u.equipment.get(slot)
+    except Exception:
+        return False, "Неизвестный слот"
+
+    if current is None:
+        return False, "Слот пуст"
+
+    # достаточно ли места в инвентаре
+    if len(u.inventory) >= u.inv_capacity:
+        return False, "Инвентарь полон"
+
+    # перенос
+    u.equipment[slot] = None
+    u.inventory.append(current)
+
+    return True, f"Снято: {item_label(current)} (в инвентарь)"
+
 
 
 def equip_from_hand_to_slot(u: UserState, slot: str, owner_id: int) -> Tuple[bool, str]:
@@ -3142,13 +3560,20 @@ def set_announce_route(src_chat_id: int, dst_chat_id: int, dst_topic_id: int = 0
 
 
 
-def _equipment_summary(u: UserState) -> str:
+def _equipment_summary(u: UserState, viewer_id: int | None = None) -> str:
     lines = []
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
         label = SLOT_LABELS.get(slot, slot)
-        lines.append(f"{label}: {item_label(it) if it else '—'}")
+        if it:
+            li = [f"{label}: {item_label(it)}"]
+            # вот здесь — статы только для привилегированного
+            li += item_stats_lines(it, viewer_id=viewer_id)
+            lines.append("\n".join(li))
+        else:
+            lines.append(f"{label}: —")
     return "\n".join(lines)
+
 
 PICK_PAGE_SIZE = 6
 
@@ -3215,7 +3640,7 @@ def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None,
 
     cls_line = f"Класс: {player_class}" if player_class else "Класс: не выбран"
     core = f"Игрок: {user_name}\n{cls_line}{lvl_line}\n{fmt_state(u)}\n{fmt_stats(u)}"
-    eq = _equipment_summary(u)
+    eq = _equipment_summary(u, viewer_id=owner_id)
     if best_text:
         return f"{core}\n{best_text}\n\nЭкипировка:\n{eq}"
     return f"{core}\n\nЭкипировка:\n{eq}"
@@ -3231,13 +3656,11 @@ async def start(m: Message):
     # быстрый минимальный ответ, чтобы пользователь точно увидел реакцию
     if m.chat.type in {ChatType.PRIVATE}:
         await m.answer(
-            "Симулятор заточки R2 Online.\n"
-            "Команды:\n"
-            "/forge — открыть панель\n"
-            "/create — выбор предмета\n"
-            "/nick НИК — установить ник\n"
-            "/help — помощь\n\n"
-            "Кнопки: ⚪ обычная точка, 🟡 благая точка. Инвентарь на 25 слотов."
+            "R2Sim - симулятор R2Online прямо в Telegram! Здесь вы можете точиться, лудиться, прокачивать персонажа, общаться и обмениваться с игроками, и это только начало.\n\n"
+            "Вся необходимая информация, обновления, чаты — смотри здесь https://t.me/R2SimServer\n\n"
+            "Обязательно поставь никнейм с помощью команды /nick *свой_никнейм*\n"
+            "И не забудь выбрать класс с помощью команды /class\n\n"
+            "Все остальные команды - по команде /help."
         )
         return
     await cmd_forge(m)
@@ -3254,6 +3677,14 @@ async def cmd_setannounce_here(m: Message):
     where = f"{dst_chat}" + (f", topic {dst_topic}" if dst_topic else "")
     await m.reply(f"Маршрут установлен: из {m.chat.id} → {where}")
 
+import statistics, random
+
+from aiogram.filters import Command
+from aiogram.types import Message
+
+@router.message(Command("dmg"))
+async def cmd_dmg_disabled(msg: Message):
+    await msg.reply("Команда отключена.")
 
 @router.message(Command("resetlvl"))
 async def cmd_resetlvl(m: Message):
@@ -3290,7 +3721,25 @@ async def cmd_hubtest(m: Message):
 async def cmd_help(m: Message):
     ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
     log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/help", m.text or "")
-    await m.reply(_user_help_text())
+    help_text = (
+        "📖 Команды:\n"
+        "/start — приветствие и ссылки\n"
+        "/help — эта подсказка\n"
+        "/nick НИК — установить или сменить ник\n"
+        "/class — выбрать или сменить класс\n"
+        "/forge — открыть панель с кнопками\n"
+        "/create — выбрать предмет и создать\n"
+        "/gear — открыть экран экипировки\n"
+        "/trade НИК — предложить обмен игроку по нику\n"
+        "/trade_cancel — отменить текущий обмен\n"
+        "/toplvl — топ игроков по уровню\n\n"
+        "Ачивки: отдельное сообщение при +7, +8, +9.\n"
+        "Инвентарь: 25+ слотов (растёт с уровнем), можно сохранять предметы.\n"
+        "Разделы: Оружия, Доспехи, Снаряжение, Плащи, Шлемы, Сапоги, Перчатки, Кольца.\n"
+        "Сундуки и ключи: 🔑 Золотой ключ и 🎁 Золотой сундук выпадают после удач/поломок; сундук открывается при наличии ключа.\n"
+    )
+    await m.reply(help_text)
+
 
 
 @router.message(Command("setlvl"))
@@ -3529,7 +3978,7 @@ async def cmd_lucktop_all(m: Message):
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeChatMember, Message
 from aiogram.enums import ChatType
 
-# --- /admin ---
+# --- /admin (единый корректный хендлер) ---
 @router.message(Command("admin"))
 async def cmd_admin(m: Message):
     ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
@@ -3558,7 +4007,7 @@ async def cmd_admin(m: Message):
         BotCommand(command="atop", description="Топ по +9"),
     ]
 
-    # правильный scope без ошибок в ЛС
+    # Узкий скоуп: только этому админу
     try:
         if m.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
             scope = BotCommandScopeChatMember(chat_id=m.chat.id, user_id=m.from_user.id)
@@ -3571,31 +4020,31 @@ async def cmd_admin(m: Message):
             pass
         await BOT_SINGLETON.set_my_commands(admin_cmds, scope=scope)
     except Exception:
-        # молча игнорируем — список дублируем текстом ниже
+        # не критично — просто покажем список текстом
         pass
 
-    txt = (
-        "Админ-команды:\n"
+    admin_help = (
+        "🔧 Команды администратора:\n"
         "/resetlvl — сбросить свой уровень до 1\n"
-        "/whattopic — показать chat_id/topic_id\n"
-        "/hubtest — тест в HUB\n"
-        "/setannounce_here — маршрут анонсов сюда\n"
-        "/setannounce dst_chat_id [topic] — маршрут анонсов\n"
-        "/setlvl user_id level [xp] — выдать уровень/XP\n"
-        "/grant user_id code value — выдать предмет/стэки\n"
-        "/grant_help — коды для /grant\n"
-        "/ulog user_id [hours] [limit] — лента за период (по умолчанию 24ч)\n"
-        "/players [page] — игроки чата\n"
-        "/players_all [page] — игроки глобально\n"
-        "/lucktop [min] [limit] — удача по чату\n"
-        "/lucktop_all [min] [limit] — удача глобально\n"
-        "/ahall — последние +7..+9\n"
+        "/whattopic — показать chat_id и topic_id\n"
+        "/hubtest — тест уведомления в HUB\n"
+        "/admin — этот список\n"
+        "/setannounce_here — маршрут оповещений в текущий чат/топик\n"
+        "/setannounce <dst_chat_id> [dst_topic_id] — настроить маршрут оповещений\n"
+        "/setlvl <user_id> <level> [xp] — установить уровень/XP\n"
+        "/grant <user_id> <code> <value> — выдать предмет/стэки\n"
+        "/grant_help — список кодов для /grant\n"
+        "/ulog <user_id> [hours] — лента действий\n"
+        "/players [page] — игроки этого чата\n"
+        "/players_all [page] — все игроки (глобально)\n"
+        "/lucktop [min] [limit] — топ удачи по чату\n"
+        "/lucktop_all [min] [limit] — топ удачи глобально\n"
+        "/ahall — последние успехи +7..+9\n"
         "/arecentup — последние удачные апы\n"
-        "/achest — последние сундуки\n"
+        "/achest — последние открытия сундуков\n"
         "/atop — топ по +9\n"
     )
-    await m.reply(txt)
-
+    await m.reply(admin_help)
 
 
 # --- АДМИН: последние апы/сундуки/статистика ---
@@ -3974,13 +4423,15 @@ async def cmd_grant_all_global(m: Message):
 
     parts = (m.text or "").split()
     if len(parts) < 3:
+        # /grant_all_global
         usage = (
             "Использование:\n"
             "/grant_all_global <code> <value>\n\n"
             "Где <code> совпадает с кодами из /grant_help.\n"
             "Примеры:\n"
-            "/grant_all_global key 2       — всем по 2 🔑\n"
-            "/grant_all_global h 5         — всем Железная алебарда +5 (если есть место)"
+            "/grant_all_global key 2         — всем по 2 🔑\n"
+            "/grant_all_global ring_scroll 1 — всем по 1 📜\n"
+            "/grant_all_global h 5           — всем Железная алебарда +5 (если есть место)\n"
         )
         await m.reply(usage)
         return
@@ -4052,15 +4503,16 @@ async def cmd_grant_all(m: Message):
         return
 
     parts = (m.text or "").split()
-    # Формат: /grant_all <code> <value>
     if len(parts) < 3:
+        # /grant_all
         usage = (
             "Использование:\n"
             "/grant_all <code> <value>\n\n"
             "Где code как в /grant (см. /grant_help)\n"
             "Примеры:\n"
-            "/grant_all key 3      — выдать всем по 3 🔑\n"
-            "/grant_all h 5        — выдать всем Железную алебарду +5 (если есть место)"
+            "/grant_all key 3            — выдать всем по 3 🔑\n"
+            "/grant_all ring_scroll 1    — выдать всем по 1 📜\n"
+            "/grant_all h 5              — выдать всем Железную алебарду +5 (если есть место)\n"
         )
         await m.reply(usage)
         return
@@ -4155,8 +4607,13 @@ async def cmd_gear(message: Message):
     ensure_player(chat_id, owner_id, user.full_name)
 
     u = load_user_state(chat_id, owner_id)
-    text = "Экипировка:\n" + _equipment_summary(u)
+    text = "Экипировка:\n" + _equipment_summary(u, viewer_id=owner_id)
     await message.answer(text, reply_markup=kb_equipment(owner_id, u))
+# Мягкий «анти-залип»: на чисто навигационных действиях снимаем busy
+    if u.busy and action in {"st", "back"}:
+        u.busy = False
+        save_user_state(chat_id, owner_id)
+
 
 
 @router.message(Command("grant"))
@@ -4166,18 +4623,24 @@ async def cmd_grant(m: Message):
         return
     log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/grant", m.text or "")
     parts = (m.text or "").split()
-    # Формат: /grant <user_id> <code> <value>
-    # equip: value = уровень (0..9)
-    # stack: value = количество (>=1)
     if len(parts) < 4:
+        # /grant
         usage = (
             "Использование:\n"
             "/grant <user_id> <code> <value>\n\n"
-            "Коды экипировки: h, a, w, helmet, boots, gloves, ts, shield, bow, katars, esword, dhal, jam, ifrit, orb\n"
-            "Стэки: key, chest\n"
+            "Коды экипировки: h, a, w, helmet, boots, gloves, ts, shield, bow, katars, esword, "
+            "dhal, jam, ifrit, orb, bs, chain, dark_arm, dark_mask, dark_gloves, dark_boots, "
+            "gnome_gun, anglahel, arondi, bjam, orb_zef, baxe, morg, raven_bow, hunt_bow, "
+            "bcleaver, msword, hblade, pdkatars, jorb, wind_orb, moon_sword, rarki_sword, "
+            "mith_heavy, magic_iron, magic_chain, mith_light, velken_arm, glory_arm, "
+            "mith_gloves, str_gloves, velken_gloves, mith_boots, velken_boots, "
+            "mith_helm, velken_mask, guard_tshield, bone_shield, reflect_sh, ass_brace, guard_brace, "
+            "soul_wings, cloak_protect, r_str, r_agi, r_int, r_cu\n"
+            "Стэки: key, chest, ring_scroll\n"
             "Примеры:\n"
-            "/grant 123456789 h 5        — выдать Железную алебарду +5\n"
-            "/grant 123456789 key 3      — выдать 3 Золотых ключа\n"
+            "/grant 123456789 h 5              — выдать Железную алебарду +5\n"
+            "/grant 123456789 key 3            — выдать 3 Золотых ключа\n"
+            "/grant 123456789 ring_scroll 1    — выдать 1 Свиток усиления колец\n"
         )
         await m.reply(usage)
         return
@@ -4499,21 +4962,37 @@ def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
 
     for i in range(start, end):
         it = u.inventory[i]
-        rows.append([InlineKeyboardButton(
-            text=item_label(it),
-            callback_data=f"{TRADE_CB}:pick:toggle:inv:{i}"
-        )])
+        rows.append([
+            InlineKeyboardButton(
+                text=item_label(it),
+                callback_data=f"{TRADE_CB}:pick:toggle:inv:{i}",
+            )
+        ])
 
     nav: List[InlineKeyboardButton] = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="« Назад", callback_data=f"{TRADE_CB}:pick:page:-1"))
+        nav.append(
+            InlineKeyboardButton(
+                text=f"« Назад ({page})",
+                callback_data=f"{TRADE_CB}:pick:page:-1",
+            )
+        )
     if end < total:
-        nav.append(InlineKeyboardButton(text="Вперёд »", callback_data=f"{TRADE_CB}:pick:page:+1"))
+        total_pages = (total - 1) // PAGE + 1
+        nav.append(
+            InlineKeyboardButton(
+                text=f"Вперёд » ({total_pages})",
+                callback_data=f"{TRADE_CB}:pick:page:+1",
+            )
+        )
     if nav:
         rows.append(nav)
 
-    rows.append([InlineKeyboardButton(text="⬅ Закрыть инвентарь", callback_data=f"{TRADE_CB}:pick:back")])
+    rows.append(
+        [InlineKeyboardButton(text="⬅ Закрыть инвентарь", callback_data=f"{TRADE_CB}:pick:back")]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def _kb_waiting() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -4680,6 +5159,35 @@ def find_user_id_by_nick(nickname: str) -> Optional[int]:
         return int(row[0]) if row else None
     finally:
         con.close()
+
+def _ascii_histogram(values: list[int], bins: int = 10, width: int = 24) -> str:
+    if not values:
+        return "—"
+    mn, mx = min(values), max(values)
+    if mn == mx:
+        return f"{mn:>3} {('█' * width)}"
+
+    # равные интервалы по целым значениям
+    span = mx - mn + 1
+    step = max(1, span // bins)
+    edges = [mn + i * step for i in range(bins)] + [mx + 1]
+
+    counts = [0] * bins
+    for v in values:
+        # последний интервал включает правую границу
+        idx = min(bins - 1, max(0, (v - mn) // step))
+        counts[idx] += 1
+
+    peak = max(counts) or 1
+    lines = []
+    for i, c in enumerate(counts):
+        left = edges[i]
+        right = edges[i + 1] - 1
+        bar_len = max(0, int(round(c / peak * width)))
+        bar = "█" * bar_len
+        lines.append(f"{left:>3}–{right:<3} {bar}")
+    return "\n".join(lines)
+
 
 def ensure_membership_row(chat_id: int, user_id: int) -> None:
     con = sqlite3.connect(DB_PATH)
@@ -5125,24 +5633,23 @@ async def callbacks(cq: CallbackQuery):
     chat_id = cq.message.chat.id
     user_id = cq.from_user.id
     ensure_player(chat_id, user_id, cq.from_user.full_name)
+
     name = display_name(chat_id, user_id, cq.from_user.full_name)
-
-    # логируем сам факт нажатия
-    log_user_event(chat_id, user_id, name, "callback", action, cq.data)
-
     u = load_user_state(chat_id, owner_id)
 
     if user_id != owner_id:
         await safe_answer(cq, "Это не твоя панель", show_alert=True)
         return
 
+    # логируем только валидные действия владельца
+    log_user_event(chat_id, user_id, name, "callback", action, cq.data)
+
     # Антиспам-кулдаун: НЕ блокируем 'back', 'st' и 'getnew'
     if not _cooldown_ok(chat_id, user_id) and action not in ("back", "st", "getnew"):
         await safe_answer(cq, "Слишком часто, подожди мгновение…")
         return
 
-    # Если уже что-то обрабатывается — разрешаем только безопасные действия
-    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew", "getnewtmpl", "gear", "gear:open", "gear:noop")
+    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew", "getnewtmpl", "gear", "gear:open", "gear:noop", "gear:choose", "gear:unequip", "gear:use", "dummy")
     if u.busy and action not in SAFE_WHEN_BUSY:
         await safe_answer(cq, "Подождите, идёт обработка…")
         return
@@ -5150,14 +5657,36 @@ async def callbacks(cq: CallbackQuery):
         await safe_answer(cq, "Подождите, идёт обработка…")
         return
 
-    # все твои проверки owner_id, cooldown и т.п.
+    # 🔒 Глобальный гард на время чужого хода в активной сделке
+    try:
+        if is_user_locked_by_trade(user_id):
+            SAFE_ACTIONS = {"st", "back", "busy", "getnew", "getnewtmpl", "dummy"}
+            SAFE_ACTION_MODES = {
+                ("gear", None),
+                ("gear", "open"),
+                ("gear", "noop"),
+                ("gear", "choose"),
+                ("gear", "replace"),
+            }
+            MUTATING_PREFIXES = {"gear:use", "gear:unequip", "inv:take", "inv:drop"}
+            action_mode_pair = (action, mode)
+            action_prefix = f"{action}:{mode}" if mode is not None else action
+            if (action not in SAFE_ACTIONS) and ((action, mode) not in SAFE_ACTION_MODES):
+                await safe_answer(
+                    cq,
+                    "Сейчас идёт обмен: предметы выбирает другой игрок. Подождите завершения его хода.",
+                    show_alert=True
+                )
+                return
+    except Exception:
+        pass
 
     # --- ОТКРЫТЬ выбор для пустого слота ---
-    m = re.match(r"^u:(\d+):gear:choose:([a-z0-9_]+):(\d+)$", cq.data)
+    m = re.match(r"^u:(\d+):gear:(?:choose|replace):([a-z0-9_]+):(\d+)$", cq.data)
     if m:
         owner_id = int(m.group(1))
         slot = m.group(2)
-        page = int(m.group(3))
+        page = int(m.group(3)) if m.group(3) is not None else 0
 
         if cq.from_user.id != owner_id:
             await safe_answer(cq, "Эта панель не твоя")
@@ -5167,14 +5696,6 @@ async def callbacks(cq: CallbackQuery):
         u = load_user_state(chat_id, owner_id)
         inv_candidates, hand_candidate = _candidate_items_for_slot(u, slot, owner_id)
 
-        # 🚫 Блокируем любые действия на панели, если у пользователя активная сделка и сейчас ход другого игрока
-        try:
-            if is_user_locked_by_trade(user_id):
-                await safe_answer(cq, "В данный момент идёт обмен: сейчас предмет выбирает другой игрок.")
-                return
-        except Exception:
-            pass
-
         text = f"Выбери предмет для слота «{slot_display_name(slot)}»:"
         await schedule_edit(
             cq.message,
@@ -5183,6 +5704,8 @@ async def callbacks(cq: CallbackQuery):
         )
         await safe_answer(cq, "Ок")
         return
+
+# ... внутри callbacks(), после проверок owner_id / cooldown / busy:
 
     # --- НАДЕТЬ из инвентаря в конкретный слот ---
     m = re.match(r"^u:(\d+):gear:use:([a-z0-9_]+):inv:(\d+):(\d+)$", cq.data)
@@ -5198,7 +5721,7 @@ async def callbacks(cq: CallbackQuery):
         ok, msg = equip_from_inventory_to_slot(u, inv_idx, slot, owner_id)
         if ok:
             save_user_state(chat_id, owner_id)
-            text = "Экипировка:\n" + _equipment_summary(u)
+            text = "Экипировка:\n" + _equipment_summary(u, viewer_id=owner_id)
             await schedule_edit(cq.message, text=text, reply_markup=kb_equipment(owner_id, u))
             await safe_answer(cq, msg)
         else:
@@ -5225,7 +5748,7 @@ async def callbacks(cq: CallbackQuery):
         ok, msg = equip_from_hand_to_slot(u, slot, owner_id)
         if ok:
             save_user_state(chat_id, owner_id)
-            text = "Экипировка:\n" + _equipment_summary(u)
+            text = "Экипировка:\n" + _equipment_summary(u, viewer_id=owner_id)
             await schedule_edit(cq.message, text=text, reply_markup=kb_equipment(owner_id, u))
             await safe_answer(cq, msg)
         else:
@@ -5300,6 +5823,75 @@ async def callbacks(cq: CallbackQuery):
             await schedule_edit(cq.message, text="Выбери класс:", reply_markup=kb_class_select(owner_id))
             await safe_answer(cq, "Класс")
             return
+
+    # --- DUMMY (тестовый манекен) ---
+    if action == "dummy":
+        if not _is_privileged(user_id):
+            await safe_answer(cq, "Недоступно.", show_alert=True)
+            return
+        sub = (mode or "open")
+
+        # безопасные события при busy/trade уже разрешены? добавь "dummy" в белые списки:
+        # SAFE_WHEN_BUSY += ("dummy",)
+        # SAFE_ACTIONS    += {"dummy"}
+
+        if sub == "open":
+            _ensure_dummy(u)
+            await schedule_edit(
+                cq.message,
+                text=_dummy_panel_text(name, u, owner_id),
+                reply_markup=kb_dummy(owner_id, u)
+            )
+            await safe_answer(cq, "Манекен")
+            return
+
+        if sub == "hit":
+            ok, msg = _dummy_hit(u)
+            save_user_state(chat_id, owner_id)
+            await schedule_edit(cq.message, text=_dummy_panel_text(name, u, owner_id), reply_markup=kb_dummy(owner_id, u))
+            await safe_answer(cq, msg if ok else f"Не получилось: {msg}", show_alert=not ok)
+            return
+
+        if sub == "auto10":
+            # 10 ударов подряд (быстро, без пауз)
+            hits = 0
+            for _ in range(10):
+                ok, _ = _dummy_hit(u)
+                if not ok: break
+                hits += 1
+                if _ensure_dummy(u).hp <= 0:
+                    break
+            save_user_state(chat_id, owner_id)
+            await schedule_edit(cq.message, text=_dummy_panel_text(name, u, owner_id), reply_markup=kb_dummy(owner_id, u))
+            await safe_answer(cq, f"Сделано ударов: {hits}")
+            return
+
+        if sub == "reset":
+            _dummy_reset(u)          # по умолчанию вернёт к max_hp (100)
+            save_user_state(chat_id, owner_id)
+            await schedule_edit(cq.message, text=_dummy_panel_text(name, u, owner_id), reply_markup=kb_dummy(owner_id, u))
+            await safe_answer(cq, "HP восстановлен")
+            return
+
+        # расширяемо: dummy:sethp:250 → parts[4] = "250"
+        if sub == "sethp":
+            if len(parts) < 5:
+                await safe_answer(cq, "Не указано HP", show_alert=True); return
+            try:
+                hp = max(1, int(parts[4]))
+            except Exception:
+                await safe_answer(cq, "HP должно быть числом", show_alert=True); return
+            _dummy_reset(u, hp=hp)
+            save_user_state(chat_id, owner_id)
+            await schedule_edit(cq.message, text=_dummy_panel_text(name, u, owner_id), reply_markup=kb_dummy(owner_id, u))
+            await safe_answer(cq, f"HP установлено: {hp}")
+            return
+
+        await safe_answer(cq, "Неизвестная команда манекена", show_alert=True)
+        return
+
+
+
 
     if action == "ringup":
         # В руках должно быть живое кольцо
@@ -6062,8 +6654,8 @@ async def callbacks(cq: CallbackQuery):
         if gear_sub == "open":
             await schedule_edit(
                 cq.message,
-                text=f"Экипировка:\n{_equipment_summary(u)}",
-                reply_markup=kb_equipment(owner_id, u),
+                text=f"Экипировка:\n{_equipment_summary(u, viewer_id=owner_id)}",
+                reply_markup=kb_equipment(owner_id, u, viewer_id=owner_id),
             )
             await safe_answer(cq, "Экипировка")
             return
@@ -6116,7 +6708,7 @@ async def callbacks(cq: CallbackQuery):
                 # Возвращаем список экипировки
                 await schedule_edit(
                     cq.message,
-                    text=f"Экипировка:\n{_equipment_summary(u)}",
+                    text=f"Экипировка:\n{_equipment_summary(u, viewer_id=owner_id)}",
                     reply_markup=kb_equipment(owner_id, u),
                 )
             finally:
@@ -6130,13 +6722,21 @@ async def callbacks(cq: CallbackQuery):
 
 
     if action == "getnewtmpl":
+        # нет сохранённого шаблона — выходим
         if not u.last_item_template:
             await safe_answer(cq, "Нет шаблона предмета", show_alert=True)
             return
 
+        base_name = u.last_item_template
+
+        # 🚫 Уникальные нельзя создавать повторно
+        if is_unique_item(base_name):
+            await safe_answer(cq, "Уникальные предметы нельзя создавать повторно.", show_alert=True)
+            return
+
         u.busy = True
         try:
-            base_name = u.last_item_template
+            await safe_answer(cq, "Выдаю новый…")
             base_lvl = initial_level_for(base_name)
             u.item = ItemState(name=base_name, level=base_lvl, alive=True)
             u.stats.attempts += 1
@@ -6151,7 +6751,6 @@ async def callbacks(cq: CallbackQuery):
         finally:
             u.busy = False
         return
-
 
     if action == "up":
         if mode not in ("n", "b"):
@@ -6184,8 +6783,10 @@ async def callbacks(cq: CallbackQuery):
                 roll = random.randint(1, 100)
                 success = (roll <= chance)
 
-                # прогресс ДО начисления опыта — нужен для наград за уровни
+                # прогресс ДО начисления опыта
                 prev_lvl, _, _ = get_player_progress(owner_id)
+
+                unique_broken = False  # объявим заранее, чтобы использовать ниже в развилке
 
                 if success:
                     if user_id in ADMIN_IDS and next_level >= 4:
@@ -6197,6 +6798,17 @@ async def callbacks(cq: CallbackQuery):
                     u.stats.success += 1
                     save_user_state(chat_id, owner_id)
 
+                    # 🔔 Уникалки: оповещение при ЛЮБОЙ удачной прокачке
+                    try:
+                        if is_unique_item(u.item.name):
+                            await announce_to_game_chat(
+                                cq.message.chat.id,
+                                f"✨ {name} улучшил {u.item.name} до +{u.item.level}",
+                                src_topic_id=cq.message.message_thread_id
+                            )
+                    except Exception:
+                        pass
+
                     _ = maybe_update_best(chat_id, user_id, u.item.name, next_level)
                     log_upgrade_success(
                         chat_id=chat_id, user_id=user_id, user_name=name,
@@ -6206,6 +6818,7 @@ async def callbacks(cq: CallbackQuery):
 
                     msg = f"Усиление предмета +{cur} {u.item.name} до +{next_level} {u.item.name} прошло удачно!"
                     await safe_answer(cq, f"✅ {u.item.name} усилен до +{u.item.level}")
+
                     if next_level in (7, 8, 9):
                         try:
                             await announce_to_game_chat(
@@ -6237,14 +6850,23 @@ async def callbacks(cq: CallbackQuery):
                     u.item.alive = False
                     save_user_state(chat_id, owner_id)
 
-                    if cur_level >= 7:
+                    # уникалка — сразу убираем из руки, чтобы показать основную панель
+                    unique_broken = is_unique_item(cur_name)
+                    if unique_broken:
+                        u.item = None
+                        save_user_state(chat_id, owner_id)
+
+                    # 🔔 Уведомление о НЕУДАЧЕ:
+                    # — всегда для уникальных
+                    # — для обычных, как раньше, с +7
+                    should_notify_break = unique_broken or (cur_level >= 7)
+                    if should_notify_break:
                         try:
                             await announce_to_game_chat(
                                 cq.message.chat.id,
-                                f"{name} сломал {cur_name}+{cur_level}",
+                                f"💥 {name} сломал {cur_name}+{cur_level}",
                                 src_topic_id=cq.message.message_thread_id,
                             )
-
                         except Exception:
                             pass
 
@@ -6258,16 +6880,17 @@ async def callbacks(cq: CallbackQuery):
 
                     success_branch = False
 
-                # XP за попытку апа (числа игроку НЕ показываем)
-                _, gained_lvls = grant_xp_for_upgrade(owner_id, u.item.name, cur, success, mode_key)
+                # XP за попытку апа (игроку не показываем)
+                xp_item_name = u.item.name if success else cur_name
+                _ , gained_lvls = grant_xp_for_upgrade(owner_id, xp_item_name, cur, success, mode_key)
 
-                # Левел/награды/ёмкость (НИКАКИХ дополнительных try здесь не нужно)
+                # Левел/награды/ёмкость
                 new_lvl, _, _ = get_player_progress(owner_id)
                 u.inv_capacity = compute_inv_capacity_for_level(25, new_lvl)
                 rewards_note = await apply_level_rewards(prev_lvl, new_lvl, u, chat_id, owner_id, cq)
                 save_user_state(chat_id, owner_id)
 
-                # В чат — только факт достижения уровня
+                # Баннер уровня
                 banner = ""
                 if new_lvl > prev_lvl:
                     await announce_to_game_chat(
@@ -6279,7 +6902,7 @@ async def callbacks(cq: CallbackQuery):
                     if rewards_note:
                         banner += f"\n{rewards_note}"
 
-                # Итоговая панель (+ баннер в начале)
+                # Итоговый экран
                 panel = panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)
                 final_text = ((banner + "\n\n") if banner else "") + f"{msg}\n\n{panel}"
 
@@ -6290,16 +6913,23 @@ async def callbacks(cq: CallbackQuery):
                         reply_markup=kb_main(owner_id, u),
                     )
                 else:
-                    await schedule_edit(
-                        cq.message,
-                        text=final_text,
-                        reply_markup=kb_broken(owner_id),
-                    )
+                    if unique_broken:
+                        # сразу основная панель (у игрока пустые руки)
+                        await schedule_edit(
+                            cq.message,
+                            text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
+                            reply_markup=kb_create_menu(owner_id),
+                        )
+                    else:
+                        # обычные предметы — экран «сломано»
+                        await schedule_edit(
+                            cq.message,
+                            text=final_text,
+                            reply_markup=kb_broken(owner_id, u),
+                        )
             finally:
                 u.busy = False
         return
-
-    await safe_answer(cq, "Ок")
 
 # ---------- запуск ----------
 # --- утилита: полностью снести команды во всех широких скоупах/языках ---
@@ -6331,6 +6961,7 @@ async def main():
     init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     BOT_SINGLETON = bot
+    await setup_global_user_menu(BOT_SINGLETON)
 
     # 👉 убедимся, что это тот бот и токен валиден
     me = await bot.get_me()
