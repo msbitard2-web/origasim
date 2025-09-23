@@ -811,6 +811,55 @@ add_item(ItemDef(
     }
 ))
 
+# === Новые предметы со статами ===============================================
+
+# Адский клинок
+add_item(ItemDef(
+    name=HELL_BLADE,
+    slot="weapon",
+    category="Оружие",
+    tags=frozenset(),          # одноруч, щит разрешён (если по правилам надо — добавишь теги)
+    start_plus=3,              # таблица дана от +0
+    grant_code="hblade",
+    upgrade_rates=EQUIP_CONFIG.get(HELL_BLADE),  # используем уже заданные шансы
+    stats_by_level={
+        0: {"dice": (1,10, 2), "acc":  3, "aspd":100},
+        1: {"dice": (1,10, 3), "acc":  4, "aspd":100},
+        2: {"dice": (1,10, 4), "acc":  5, "aspd":100},
+        3: {"dice": (1,10, 5), "acc":  6, "aspd":100},
+        4: {"dice": (1,12, 7), "acc":  8, "aspd":100},
+        5: {"dice": (1,14, 9), "acc": 10, "aspd":100},
+        6: {"dice": (1,16,11), "acc": 12, "aspd":100},
+        7: {"dice": (1,18,13), "acc": 14, "aspd":100},
+        8: {"dice": (2, 9,15), "acc": 16, "aspd":100},
+        9: {"dice": (2,10,17), "acc": 18, "aspd":100},
+    }
+))
+
+# Англахель
+add_item(ItemDef(
+    name=ANGLAHEL,
+    slot="weapon",
+    category="Оружие",
+    tags=frozenset(),
+    start_plus=3,
+    grant_code="anglahel",
+    upgrade_rates=EQUIP_CONFIG.get(ANGLAHEL),
+    stats_by_level={
+        0: {"dice": (2, 6, 1), "acc":  1, "aspd":10},
+        1: {"dice": (2, 6, 2), "acc":  2, "aspd":10},
+        2: {"dice": (2, 6, 3), "acc":  3, "aspd":10},
+        3: {"dice": (2, 6, 4), "acc":  4, "aspd":10},
+        4: {"dice": (2, 7, 6), "acc":  6, "aspd":20},
+        5: {"dice": (2, 8, 8), "acc":  8, "aspd":20},
+        6: {"dice": (2, 9,10), "acc": 10, "aspd":25},
+        7: {"dice": (2,10,12), "acc": 12, "aspd":30},
+        8: {"dice": (3,10,12), "acc": 14, "aspd":30},
+        9: {"dice": (3,11,15), "acc": 16, "aspd":30},
+    }
+))
+
+
 # --- Автогенерация удобных структур (не ломает старые) -----------------------
 from collections import defaultdict
 
@@ -929,12 +978,10 @@ def item_stats_lines(it, viewer_id: int | None = None) -> list[str]:
     Небольшой блок строк со статами предмета (для отображения).
     Статы видны только привилегированным (админам/тестерам).
     """
-    # если указан viewer_id и он НЕ привилегирован — скрываем статы
     try:
         if viewer_id is not None and not _is_privileged(viewer_id):
             return []
     except Exception:
-        # на всякий случай, если _is_privileged недоступен — не светим статы
         return []
 
     st = _weapon_stats_for(it.name, getattr(it, "level", 0))
@@ -944,8 +991,14 @@ def item_stats_lines(it, viewer_id: int | None = None) -> list[str]:
     dmg = _fmt_damage(st["dice"])
     acc = int(st["acc"])
     lines = [f"Урон: {dmg}", f"Точность: {acc}"]
+
     if "crit" in st:
         lines.append(f"Крит. шанс: {int(st['crit'])}%")
+
+    # ✅ Новое: скорость атаки (если задана)
+    if "aspd" in st:
+        lines.append(f"Скорость атаки: {int(st['aspd'])}")
+
     return lines
 
 def roll_damage(dice: Dice) -> int:
@@ -1282,6 +1335,44 @@ CHEST_REWARDS = {
 KEY_DROP_PCT   = float(os.getenv("KEY_DROP_PCT", "2.5"))
 CHEST_DROP_PCT = float(os.getenv("CHEST_DROP_PCT", "2.5"))
 
+# ==== ЕДИНЫЙ РАЗДЕЛ ЭКИПИРОВКИ + ЗАПРЕТ НА СОЗДАНИЕ НЕКОТОРЫХ ПРЕДМЕТОВ ====
+
+# 1) Что НЕЛЬЗЯ создавать (но можно получить из сундуков/ивентов и т.п.)
+UNCRAFTABLE_ITEMS: set[str] = {
+    IFRIT_SWORD,           # Меч Ифрита
+    DAMASCUS_HALBERD,      # Дамасская алебарда
+    JAMADHARS,             # Джамадхары убийцы
+    IFRIT_ARMOR_H,         # Доспех Ифрита
+    IFRIT_ARMOR_L,         # Легкий доспех Ифрита
+    IFRIT_ARMOR_A,         # Доспех энергии Ифрита
+    KRIS,                  # Крис
+    JUSTICE_SWORD,         # Меч правосудия
+    COMPOSITE_BOW,         # Композитный лук
+    WATER_ORB,             # Орб воды
+    PRIEST_SCEPTER,        # Скипетр жреца
+}
+
+# --- запрет создания некоторых предметов (центральный гард) ---
+class UncreatableError(Exception):
+    pass
+
+def _ensure_creatable_or_raise(item_name: str, *, allow_uncreatable: bool = False):
+    """
+    Централизованная проверка «можно ли СОЗДАТЬ предмет игроком».
+    - allow_uncreatable=True используем ТОЛЬКО из сундуков/ивентов/админ-гранта.
+    """
+    if not allow_uncreatable and item_name in UNCRAFTABLE_ITEMS:
+        raise UncreatableError(item_name)
+
+def is_item_creatable(item_name: str) -> bool:
+    return item_name not in UNCRAFTABLE_ITEMS
+
+
+def available_to_create_in_category(category: str) -> list[str]:
+    """Список предметов категории, доступных для создания прямо сейчас."""
+    return [i for i in CATEGORIES.get(category, []) if is_item_creatable(i)]
+
+# 2) ЕДИНЫЕ категории (включая то, что раньше было «уникальным»)
 CATEGORIES = {
     "Оружие": [
         HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
@@ -1289,8 +1380,17 @@ CATEGORIES = {
         BATTLE_AXE, MORGLAI, RAVEN_LONGBOW, HUNTER_BOW, BLOOD_CLEAVER, MAGE_SWORD,
         HELL_BLADE, PRIEST_DARK_KATARS, JUPITER_ORB, PIERCING_WIND_ORB,
         MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
+        # предметы, которые пока нельзя создавать:
+        KRIS, JUSTICE_SWORD, PRIEST_SCEPTER, COMPOSITE_BOW, WATER_ORB,
+        DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD,
     ],
-    "Доспехи":     [ARMOR, CHAIN_ARMOR, DARK_ARMOR, MITHRIL_HEAVY_ARMOR, MAGIC_IRON_ARMOR, MAGIC_CHAIN_ARMOR, MITHRIL_LIGHT_ARMOR, VELKEN_ARMOR, GLORY_ARMOR],
+    "Доспехи": [
+        ARMOR, CHAIN_ARMOR, DARK_ARMOR,
+        MITHRIL_HEAVY_ARMOR, MAGIC_IRON_ARMOR, MAGIC_CHAIN_ARMOR,
+        MITHRIL_LIGHT_ARMOR, VELKEN_ARMOR, GLORY_ARMOR,
+        # «раньше уникальные» — теперь просто в категории
+        IFRIT_ARMOR_H, IFRIT_ARMOR_A, IFRIT_ARMOR_L,
+    ],
     "Снаряжение":  [SHIELD, GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD, ASSASSIN_BRACELET, GUARDIAN_BRACELET],
     "Плащи":       [WINGS, SOUL_WINGS, CLOAK_OF_PROTECTION],
     "Шлемы":       [HELMET, DARK_MASK, MITHRIL_HELMET, VELKEN_MASK],
@@ -1305,43 +1405,44 @@ CATEGORIES = {
     ],
 }
 
+# 3) Порядок и быстрые маппинги
 CATEGORY_ORDER = list(CATEGORIES.keys())
 CATEGORY_BY_ITEM: Dict[str, str] = {item: cat for cat, items in CATEGORIES.items() for item in items}
 
-CATEGORY_BY_ITEM.update({
-    KRIS: "Оружие",
-    JUSTICE_SWORD: "Оружие",
-    PRIEST_SCEPTER: "Оружие",
-    COMPOSITE_BOW: "Оружие",
-    WATER_ORB: "Оружие",
-
-    IFRIT_ARMOR_H: "Доспехи",
-    IFRIT_ARMOR_A: "Доспехи",
-    IFRIT_ARMOR_L: "Доспехи",
-})
-
-
-# --- классы игроков ---
-CLASS_KNIGHT      = "Рыцарь"
-CLASS_RANGER      = "Рейнджер"
-CLASS_MAGE        = "Маг"
-CLASS_ASSASSIN    = "Ассасин"
-CLASS_SUMMONER    = "Призыватель"
-
-CLASS_NAMES = [CLASS_KNIGHT, CLASS_RANGER, CLASS_MAGE, CLASS_ASSASSIN, CLASS_SUMMONER]
-
-# Полный список предметов для удобной фильтрации
-ALL_ITEMS = set()
-for _lst in CATEGORIES.values():
-    ALL_ITEMS.update(_lst)
-ALL_ITEMS.update({DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD})
-ALL_ITEMS.update({KRIS, JUSTICE_SWORD, PRIEST_SCEPTER, COMPOSITE_BOW, WATER_ORB,
-                  IFRIT_ARMOR_H, IFRIT_ARMOR_A, IFRIT_ARMOR_L})
+# 4) Полный список предметов (для фильтров/валидации)
+ALL_ITEMS: set[str] = {item for items in CATEGORIES.values() for item in items}
 
 # Пока всем можно все — оставим как дефолт.
 # Когда пришлёшь ограничения, заполним тут по классам.
 # --- классы игроков (оставить как есть выше) ---
 # CLASS_KNIGHT, CLASS_RANGER, CLASS_MAGE, CLASS_ASSASSIN, CLASS_SUMMONER
+
+
+CLASSLESS_CATEGORIES = {"Кольца"}
+
+# запрещённые сочетания щита с конкретным оружием
+KNIGHT_NO_SHIELD_WEAPONS = {HALBERD, DAMASCUS_HALBERD}
+RANGER_NO_SHIELD_WEAPONS = {ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW, GNOME_GUN}
+SUMMONER_NO_SHIELD_WEAPONS = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB}
+
+# общий пул «явно двуручного/несовместимого со щитом» оружия
+TWO_HANDED_OR_SHIELD_FORBIDDEN = {
+    HALBERD, DAMASCUS_HALBERD,            # алебарды
+    TWO_HANDED_SWORD,                     # двуручный меч
+    ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW,   # луки
+    GNOME_GUN,                            # ружьё
+    ORB_SUMMONER, ORB_ZEPHYROS,           # орбы
+}
+
+# --- классы игроков (должны быть объявлены до CLASS_ALLOWED) ---
+CLASS_KNIGHT   = "Рыцарь"
+CLASS_RANGER   = "Рейнджер"
+CLASS_MAGE     = "Маг"
+CLASS_ASSASSIN = "Ассасин"
+CLASS_SUMMONER = "Призыватель"
+
+CLASS_NAMES = [CLASS_KNIGHT, CLASS_RANGER, CLASS_MAGE, CLASS_ASSASSIN, CLASS_SUMMONER]
+
 
 # Разрешённые к НОШЕНИЮ предметы (точить можно любые — это ниже отдельно)
 CLASS_ALLOWED: Dict[str, Set[str]] = {
@@ -1438,23 +1539,6 @@ CLASS_ALLOWED[CLASS_RANGER]  |= {COMPOSITE_BOW, IFRIT_ARMOR_L}
 CLASS_ALLOWED[CLASS_SUMMONER]|= {WATER_ORB, IFRIT_ARMOR_L}
 
 
-
-CLASSLESS_CATEGORIES = {"Кольца"}
-
-# запрещённые сочетания щита с конкретным оружием
-KNIGHT_NO_SHIELD_WEAPONS = {HALBERD, DAMASCUS_HALBERD}
-RANGER_NO_SHIELD_WEAPONS = {ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW, GNOME_GUN}
-SUMMONER_NO_SHIELD_WEAPONS = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB}
-
-# общий пул «явно двуручного/несовместимого со щитом» оружия
-TWO_HANDED_OR_SHIELD_FORBIDDEN = {
-    HALBERD, DAMASCUS_HALBERD,            # алебарды
-    TWO_HANDED_SWORD,                     # двуручный меч
-    ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW,   # луки
-    GNOME_GUN,                            # ружьё
-    ORB_SUMMONER, ORB_ZEPHYROS,           # орбы
-}
-
 def _shield_combo_allowed(pclass: Optional[str], weapon_name: str) -> bool:
     if not weapon_name:
         return True
@@ -1508,6 +1592,16 @@ def validate_gear_with_weapon(pclass: Optional[str], weapon: Optional["ItemState
             return "Этот щит нельзя носить с выбранным оружием."
         return "Этот предмет нельзя носить с текущим оружием."
     return None
+
+def build_items_kb(category: str) -> InlineKeyboardMarkup:
+    items = available_to_create_in_category(category)
+    buttons = []
+    for name in items:
+        buttons.append([InlineKeyboardButton(text=name, callback_data=f"craft:{name}")])
+    if not buttons:
+        buttons.append([InlineKeyboardButton(text="Недоступно сейчас", callback_data="noop")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
 
 
 
@@ -3194,29 +3288,28 @@ def kb_create_class_gate(owner_id: int, cat_index: int, pclass: str | None) -> I
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# Пагинация для списка предметов
-CREATE_PAGE_SIZE = 10  # вертикальный список
+CREATE_PAGE_SIZE = 10
 
 def kb_create_items_for_class(
     owner_id: int,
     cat_index: int,
     filter_key: str,
     page: int,
-    items: list[tuple[str, str]],
+    items: list[tuple[str, str]],  # [(code, item_name)]
 ) -> InlineKeyboardMarkup:
-    # сортировка по названию
-    items_sorted = sorted(items, key=lambda x: x[1])
+    # скрываем то, что нельзя создавать
+    items = [it for it in items if is_item_creatable(it[1])]
 
+    items_sorted = sorted(items, key=lambda x: x[1])
     start = page * CREATE_PAGE_SIZE
     end = start + CREATE_PAGE_SIZE
     slice_items = items_sorted[start:end]
 
     rows: list[list[InlineKeyboardButton]] = []
     for code, item_name in slice_items:
-        label = _label_with_base_plus(item_name)   # <-- вот здесь добавили "+N"
+        label = _label_with_base_plus(item_name)
         rows.append([InlineKeyboardButton(text=label, callback_data=f"u:{owner_id}:cr:{code}")])
 
-    # навигация
     max_page_index = max(0, (len(items_sorted) - 1) // CREATE_PAGE_SIZE)
     nav: list[InlineKeyboardButton] = []
     if page > 0:
@@ -3226,13 +3319,9 @@ def kb_create_items_for_class(
     if nav:
         rows.append(nav)
 
-    # фильтр / назад
     rows.append([InlineKeyboardButton(text="Изменить фильтр", callback_data=f"u:{owner_id}:crcat:{cat_index}")])
     rows.append([InlineKeyboardButton(text="⬅ К разделам", callback_data=f"u:{owner_id}:choose")])
-
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 
 
 def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
@@ -3398,13 +3487,19 @@ def kb_inventory_confirm_drop(owner_id: int, idx: int, page: int) -> InlineKeybo
     ])
 
 def kb_broken(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
-    rows = []
-    base = u.last_item_template
-    if base and not is_unique_item(base):
-        rows.append([InlineKeyboardButton(text=f"Создать такой же", callback_data=f"u:{owner_id}:getnewtmpl")])
+    rows: list[list[InlineKeyboardButton]] = []
+
+    base = getattr(u, "last_item_template", None)
+    base_name = base if isinstance(base, str) else (getattr(base, "name", None) if base else None)
+
+    if base_name and is_item_creatable(base_name):
+        rows.append([InlineKeyboardButton(
+            text="Создать такой же",
+            callback_data=f"u:{owner_id}:getnewtmpl"
+        )])
+
     rows.append([InlineKeyboardButton(text="⬅ Панель", callback_data=f"u:{owner_id}:st")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
 
 # наверху файла убедись, что есть:
 from typing import Optional
@@ -5820,6 +5915,20 @@ async def trade_callbacks(cq: CallbackQuery):
 # ======================== /ОБМЕН ПРЕДМЕТАМИ (v4.1) ========================
 
 # ---------- callbacks ----------
+# пример: хендлер нажатия кнопки «создать предмет»
+@router.callback_query(F.data.startswith("craft:"))
+async def on_craft_item(cq: CallbackQuery):
+    item_name = cq.data.split(":", 1)[1]
+
+    # Жёсткий запрет для ручного создания (в т.ч. оружия)
+    if not is_item_creatable(item_name):
+        await cq.answer("Этот предмет сейчас нельзя создать.", show_alert=True)
+        return
+
+    # ... дальше твоя логика
+
+    await cq.answer("Создано!", show_alert=False)
+
 @router.callback_query(F.data.startswith("u:"))
 async def callbacks(cq: CallbackQuery):
     item_name = None
@@ -6449,6 +6558,11 @@ async def callbacks(cq: CallbackQuery):
         else:
             item_name = HALBERD
 
+        # Жёсткий запрет на крафт отдельных предметов
+        if not is_item_creatable(item_name):
+            await safe_answer(cq, "Этот предмет сейчас нельзя создать.", show_alert=True)
+            return
+
         u.busy = True
         try:
             await safe_answer(cq, "Обрабатываю…")
@@ -6535,7 +6649,6 @@ async def callbacks(cq: CallbackQuery):
 
             prev_name = u.item.name
             base_lvl = initial_level_for(prev_name)
-            code = code_for_item(prev_name)
 
             u.busy = True
             try:
@@ -6548,16 +6661,21 @@ async def callbacks(cq: CallbackQuery):
                 u.item = None
                 save_user_state(chat_id, owner_id)
 
-                base_text = (
-                    f"Создать такой же: {prev_name}"
-                    if _is_ring(prev_name)
-                    else f"Создать такой же: {prev_name} +{base_lvl}"
-                )
-                markup = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(
+                # Кнопку "Создать такой же" показываем только если предмет вообще можно создавать
+                create_same_row: list[list[InlineKeyboardButton]] = []
+                if prev_name and is_item_creatable(prev_name):
+                    base_text = (
+                        f"Создать такой же: {prev_name}"
+                        if _is_ring(prev_name)
+                        else f"Создать такой же: {prev_name} +{base_lvl}"
+                    )
+                    create_same_row = [[InlineKeyboardButton(
                         text=base_text,
-                        callback_data=f"u:{owner_id}:cr:{code}"
-                    )],
+                        callback_data=f"u:{owner_id}:getnewtmpl"
+                    )]]
+
+                markup = InlineKeyboardMarkup(inline_keyboard=[
+                    *create_same_row,
                     [InlineKeyboardButton(text="⬅ К разделам", callback_data=f"u:{owner_id}:choose")],
                     [InlineKeyboardButton(
                         text=f"📦 Инвентарь ({len(u.inventory)}/{u.inv_capacity})",
@@ -6567,7 +6685,7 @@ async def callbacks(cq: CallbackQuery):
 
                 await schedule_edit(
                     cq.message,
-                    text="Сохранено в инвентарь. Хотите создать такой же предмет?",
+                    text="Сохранено в инвентарь.",
                     reply_markup=markup,
                 )
             finally:
@@ -6916,16 +7034,15 @@ async def callbacks(cq: CallbackQuery):
 
 
     if action == "getnewtmpl":
-        # нет сохранённого шаблона — выходим
         if not u.last_item_template:
             await safe_answer(cq, "Нет шаблона предмета", show_alert=True)
             return
 
         base_name = u.last_item_template
 
-        # 🚫 Уникальные нельзя создавать повторно
-        if is_unique_item(base_name):
-            await safe_answer(cq, "Уникальные предметы нельзя создавать повторно.", show_alert=True)
+        # 🚫 Предмет сейчас нельзя создавать — выходим
+        if not is_item_creatable(base_name):
+            await safe_answer(cq, "Этот предмет сейчас нельзя создать.", show_alert=True)
             return
 
         u.busy = True
@@ -6935,7 +7052,6 @@ async def callbacks(cq: CallbackQuery):
             u.item = ItemState(name=base_name, level=base_lvl, alive=True)
             u.stats.attempts += 1
             save_user_state(chat_id, owner_id)
-
             await schedule_edit(
                 cq.message,
                 text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
@@ -7133,6 +7249,8 @@ async def _purge_all_bot_commands(bot: Bot):
         BotCommandScopeAllPrivateChats,
         BotCommandScopeAllGroupChats,
         BotCommandScopeAllChatAdministrators,
+        BotCommandScopeChat,
+        BotCommandScopeChatAdministrators,
     )
     scopes = [
         BotCommandScopeDefault(),
@@ -7142,20 +7260,51 @@ async def _purge_all_bot_commands(bot: Bot):
     ]
     langs = [None, "ru", "en", "uk"]  # расширяй при необходимости
 
+    # Чистим «широкие» скоупы
     for scope in scopes:
         for lang in langs:
             try:
                 await bot.delete_my_commands(scope=scope, language_code=lang)
             except Exception:
-                # игнорируем отсутствие команд/прав
                 pass
+
+    # Дополнительно попытка зачистить точечные скоупы чатов (если раньше ставились локально)
+    try:
+        con = sqlite3.connect(DB_PATH)
+        cur = con.cursor()
+        chat_ids = set()
+
+        cur.execute("SELECT DISTINCT chat_id FROM memberships")
+        chat_ids.update(int(r[0]) for r in cur.fetchall())
+
+        cur.execute("SELECT DISTINCT src_chat_id, dst_chat_id FROM announce_routes")
+        for src, dst in cur.fetchall():
+            chat_ids.add(int(src))
+            chat_ids.add(int(dst))
+
+        from aiogram.types import BotCommandScopeChat, BotCommandScopeChatAdministrators
+        for cid in chat_ids:
+            try:
+                await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=cid))
+            except Exception:
+                pass
+            try:
+                await bot.delete_my_commands(scope=BotCommandScopeChatAdministrators(chat_id=cid))
+            except Exception:
+                pass
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
 
 async def main():
     global BOT_SINGLETON
     init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     BOT_SINGLETON = bot
-    await setup_global_user_menu(BOT_SINGLETON)
+    await setup_global_user_menu(BOT_SINGLETON)  # тут ничего не должно выставлять команды
 
     # 👉 убедимся, что это тот бот и токен валиден
     me = await bot.get_me()
@@ -7178,30 +7327,76 @@ async def main():
     dp = Dispatcher()
     dp.include_router(router)
 
+    # Сначала полностью чистим
     await _purge_all_bot_commands(bot)
 
-    # Ставим общий список команд для всех пользователей (только юзерские)
+    # Затем везде ставим один и тот же «пользовательский» набор
+    from aiogram.types import (
+        BotCommandScopeDefault,
+        BotCommandScopeAllPrivateChats,
+        BotCommandScopeAllGroupChats,
+        BotCommandScopeAllChatAdministrators,
+        BotCommandScopeChat,
+        BotCommandScopeChatAdministrators,
+    )
+
     common_cmds = [
-        BotCommand(command="start", description="Запуск и краткая справка"),
-        BotCommand(command="forge", description="Открыть панель"),
-        BotCommand(command="create", description="Выбрать и создать предмет"),
-        BotCommand(command="nick", description="Установить ник"),
-        BotCommand(command="help", description="Помощь"),
-        BotCommand(command="gear", description="Экран экипировки"),
-        BotCommand(command="class", description="Выбрать/сменить класс"),
-        BotCommand(command="trade", description="Обмен с игроком: /trade НИК"),
+        BotCommand(command="start",        description="Запуск и краткая справка"),
+        BotCommand(command="forge",        description="Открыть панель"),
+        BotCommand(command="create",       description="Выбрать и создать предмет"),
+        BotCommand(command="nick",         description="Установить ник"),
+        BotCommand(command="help",         description="Помощь"),
+        BotCommand(command="gear",         description="Экран экипировки"),
+        BotCommand(command="class",        description="Выбрать/сменить класс"),
+        BotCommand(command="trade",        description="Обмен с игроком: /trade НИК"),
         BotCommand(command="trade_cancel", description="Отменить обмен"),
-        BotCommand(command="toplvl", description="Глобальный топ по уровню"),
+        BotCommand(command="toplvl",       description="Глобальный топ по уровню"),
     ]
+
+    # Перекрываем глобальные скоупы одинаковым списком (включая админов)
+    for scope in (
+        BotCommandScopeDefault(),
+        BotCommandScopeAllPrivateChats(),
+        BotCommandScopeAllGroupChats(),
+        BotCommandScopeAllChatAdministrators(),
+    ):
+        try:
+            await bot.set_my_commands(common_cmds, scope=scope)
+        except Exception:
+            pass
+
+    # Дополнительно перекрываем возможные «пер-чат» скоупы, если они когда-то выставлялись
     try:
-        await bot.set_my_commands([], scope=None)
-    except Exception:
-        pass
-    await bot.set_my_commands(common_cmds)
+        con = sqlite3.connect(DB_PATH)
+        cur = con.cursor()
+        chat_ids = set()
+
+        cur.execute("SELECT DISTINCT chat_id FROM memberships")
+        chat_ids.update(int(r[0]) for r in cur.fetchall())
+
+        cur.execute("SELECT DISTINCT src_chat_id, dst_chat_id FROM announce_routes")
+        for src, dst in cur.fetchall():
+            chat_ids.add(int(src))
+            chat_ids.add(int(dst))
+
+        for cid in chat_ids:
+            try:
+                await bot.set_my_commands(common_cmds, scope=BotCommandScopeChat(chat_id=cid))
+            except Exception:
+                pass
+            try:
+                await bot.set_my_commands(common_cmds, scope=BotCommandScopeChatAdministrators(chat_id=cid))
+            except Exception:
+                pass
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
 
     log.info("Bot started")
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
-    asyncio.run(main()) 
+    asyncio.run(main())
