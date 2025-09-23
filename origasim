@@ -4217,50 +4217,51 @@ async def cmd_lucktop_all(m: Message):
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeChatMember, Message
 from aiogram.enums import ChatType, ParseMode
 
-# --- /admin (единый корректный хендлер) ---
+# --- admin command ---
 @router.message(Command("admin"))
-async def cmd_admin(m: Message):
-    ensure_player(m.chat.id, m.from_user.id, m.from_user.full_name)
-    log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/admin", m.text or "")
-    if not is_admin(m.from_user.id):
-        await m.reply("Команда недоступна.")
+async def cmd_admin(message: Message):
+    user_id = message.from_user.id
+    if not is_admin(user_id):
+        await message.answer("Команда недоступна.")
         return
 
     admin_cmds = [
-        BotCommand(command="resetlvl", description="Сбросить СВОЙ уровень до 1"),
-        BotCommand(command="whattopic", description="Показать chat_id и topic_id"),
-        BotCommand(command="hubtest", description="Тест-уведомление в HUB"),
+        BotCommand(command="resetlvl",         description="Сбросить СВОЙ уровень до 1"),
+        BotCommand(command="whattopic",        description="Показать chat_id и topic_id"),
+        BotCommand(command="hubtest",          description="Тест-уведомление в HUB"),
+        BotCommand(command="admin",            description="Показать список админ-команд"),
         BotCommand(command="setannounce_here", description="Анонсы из этого чата → сюда"),
-        BotCommand(command="setannounce", description="Анонсы: /setannounce dst_chat_id [topic]"),
-        BotCommand(command="setlvl", description="setlvl user_id level [xp]"),
-        BotCommand(command="grant", description="grant user_id code value"),
-        BotCommand(command="grant_help", description="Список кодов выдачи"),
-        BotCommand(command="ulog", description="ulog user_id [hours] [limit]"),
-        BotCommand(command="players", description="Игроки этого чата"),
-        BotCommand(command="players_all", description="Игроки глобально"),
-        BotCommand(command="lucktop", description="Топ удачи по чату"),
-        BotCommand(command="lucktop_all", description="Топ удачи глобально"),
-        BotCommand(command="ahall", description="Последние +7..+9"),
-        BotCommand(command="arecentup", description="Последние удачные апы"),
-        BotCommand(command="achest", description="Последние сундуки"),
-        BotCommand(command="atop", description="Топ по +9"),
-        BotCommand(command="atop9", description="Топ по +9"),
+        BotCommand(command="setannounce",      description="Анонсы: /setannounce dst_chat_id [topic]"),
+        BotCommand(command="setlvl",           description="setlvl user_id level [xp]"),
+        BotCommand(command="grant",            description="grant user_id code value"),
+        BotCommand(command="grant_help",       description="Список кодов выдачи"),
+        BotCommand(command="ulog",             description="ulog user_id [hours] [limit]"),
+        BotCommand(command="players",          description="Игроки этого чата"),
+        BotCommand(command="players_all",      description="Игроки глобально"),
+        BotCommand(command="lucktop",          description="Топ удачи по чату"),
+        BotCommand(command="lucktop_all",      description="Топ удачи глобально"),
+        BotCommand(command="ahall",            description="Последние +7..+9"),
+        BotCommand(command="arecentup",        description="Последние удачные апы"),
+        BotCommand(command="achest",           description="Последние сундуки"),
+        BotCommand(command="atop",             description="Топ по +9"),
+        BotCommand(command="atop9",            description="Топ по +9"),
     ]
 
-    # Узкий скоуп: только этому админу
+    # Узкий скоуп: в группах — только этому админу, в ЛС — для текущего чата
     try:
-        if m.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
-            scope = BotCommandScopeChatMember(chat_id=m.chat.id, user_id=m.from_user.id)
+        if message.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+            scope = BotCommandScopeChatMember(chat_id=message.chat.id, user_id=user_id)
         else:
-            scope = BotCommandScopeChat(chat_id=m.chat.id)
+            scope = BotCommandScopeChat(chat_id=message.chat.id)
 
+        # Ставим команды ТОЛЬКО для выбранного скоупа
         try:
-            await BOT_SINGLETON.set_my_commands([], scope=scope)
+            await message.bot.set_my_commands([], scope=scope)
         except Exception:
             pass
-        await BOT_SINGLETON.set_my_commands(admin_cmds, scope=scope)
+        await message.bot.set_my_commands(admin_cmds, scope=scope)
     except Exception:
-        # не критично — просто покажем список текстом
+        # не критично — просто покажем список текстом ниже
         pass
 
     admin_help = (
@@ -4284,7 +4285,8 @@ async def cmd_admin(m: Message):
         "/achest — последние открытия сундуков\n"
         "/atop9 — топ по +9\n"
     )
-    await m.reply(admin_help)
+    await message.reply(admin_help)
+
 
 
 # --- АДМИН: последние апы/сундуки/статистика ---
