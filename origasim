@@ -9,6 +9,11 @@ import asyncio
 import random
 import time
 from dataclasses import dataclass, field
+try:
+    from typing import Literal, Optional, List, Tuple, Dict
+except ImportError:  # на старых версиях Python
+    from typing_extensions import Literal
+    from typing import Optional, List, Tuple, Dict
 from typing import Dict, Optional, Set, Tuple, List
 import sqlite3
 import json
@@ -16,7 +21,6 @@ from pathlib import Path
 from datetime import datetime
 import json as _json
 import re
-from types import SimpleNamespace
 
 # --- .env загрузка ---
 from dotenv import load_dotenv  # <-- ВНЕ функции, чтобы было доступно ниже
@@ -35,18 +39,6 @@ def _load_env():
                     os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 _load_env()
-
-# рядом с другими env вверху файла:
-def _hub_route_or_none() -> Optional[tuple[int,int]]:
-    try:
-        hub_chat = int(os.getenv("HUB_CHAT_ID", "0") or 0)
-        hub_topic = int(os.getenv("HUB_TOPIC_ID", "0") or 0)
-        if hub_chat != 0:
-            return hub_chat, hub_topic  # hub_topic может быть 0, если хочешь в общий поток
-    except Exception:
-        pass
-    return None
-
 
 
 from aiogram import Bot, Dispatcher, Router, F
@@ -87,6 +79,8 @@ def init_db():
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA synchronous=NORMAL")
 
         # --- states: PK (user_id, chat_id), chat_id=0 при USE_GLOBAL_STATE ---
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='states'")
@@ -125,6 +119,7 @@ def init_db():
                 )
             """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_states_user_chat ON states(user_id, chat_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_states_user ON states(user_id)")
 
         # --- upgrades ---
         cur.execute("""
@@ -144,6 +139,8 @@ def init_db():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_to9  ON upgrades(item_name, to_lvl)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_user ON upgrades(user_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_chat_user_ts ON upgrades(chat_id, user_id, ts)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_to_lvl ON upgrades(to_lvl)")
 
         # --- best_achievements: всегда глобально для пользователя (chat_id=0), но схема с chat_id для совместимости вызовов ---
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='best_achievements'")
@@ -218,6 +215,7 @@ def init_db():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_ts   ON chest_rewards(ts)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_user ON chest_rewards(user_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_chat_user_ts ON chest_rewards(chat_id, user_id, ts)")
 
         # --- players / players_global / memberships ---
         cur.execute("""
@@ -251,6 +249,7 @@ def init_db():
             cur.execute("ALTER TABLE players_global ADD COLUMN xp INTEGER NOT NULL DEFAULT 0")
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_global_nick ON players_global(nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_global_seen ON players_global(last_seen_ts DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_players_global_level_xp ON players_global(level, xp)")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS memberships(
@@ -262,6 +261,8 @@ def init_db():
             )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_chat_seen ON memberships(chat_id, last_seen_ts DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_chat ON memberships(chat_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_user_seen ON memberships(user_id, last_seen_ts DESC)")
 
         # --- announce_routes ---
         cur.execute("""
@@ -435,7 +436,7 @@ async def _hub_ping_once():
 async def announce_level_up(user_name: str, new_lvl: int, src_chat_id: int, *, src_topic_id: int | None = None):
     await announce_to_game_chat(
         src_chat_id,
-        f"🎉 {user_name} достигнул {new_lvl} уровня",
+        f"🎉 {user_name} достиг {new_lvl} уровня",
         src_topic_id=src_topic_id
     )
 
@@ -723,9 +724,6 @@ EQUIP_CONFIG = {
 # ВСТАВЬТЕ этот блок один раз. Он НЕ ломает старые структуры — лишь добавляет
 # новый «источник правды» и мягко переопределяет функции с безопасным fallback.
 
-from dataclasses import dataclass
-from typing import Dict, Optional, Tuple, List, Literal
-
 # Используем вашу же нотацию Dice (n, sides, bonus)
 try:
     Dice  # уже объявлен выше?
@@ -832,35 +830,23 @@ NEW_CHEST_UNIQUE_MIN_LVL = {name: it.min_chest_plus for name, it in ITEMS.items(
 
 # --- ПЕРЕХВАТЫ ФУНКЦИЙ: сперва читаем из реестра, затем fallback -------------
 # Сохраняем оригиналы, если они уже объявлены выше в файле.
-_ORIG_weapon_stats_for   = globals().get("_weapon_stats_for")
-_ORIG_get_success_rate   = globals().get("get_success_rate")
-_ORIG_initial_level_for  = globals().get("initial_level_for")
-_ORIG_slot_for_item      = globals().get("slot_for_item")
-_ORIG_shield_combo_allow = globals().get("_shield_combo_allowed")
-
-def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
-    it = ITEMS.get(name)
-    if it and it.stats_by_level:
-        lvl = max(0, min(9, int(level)))
-        stats = it.stats_by_level.get(lvl)
-        if stats:
-            # Возвращаем копию, чтобы снаружи никто не мутировал реестр
-            return dict(stats)
-    # fallback к старой версии, если предмет ещё не перенесён
-    if callable(_ORIG_weapon_stats_for):
-        return _ORIG_weapon_stats_for(name, level)
-    return None
+_LEG_weapon_stats_for   = lambda name, level: globals().get("_weapon_stats_for_legacy", lambda *_: None)(name, level)
+_LEG_get_success_rate   = lambda item, nxt, mode: globals().get("get_success_rate_legacy", lambda *_: 0)(item, nxt, mode)
+_LEG_initial_level_for  = lambda tmpl: globals().get("initial_level_for_legacy", lambda *_: 0)(tmpl)
+_LEG_slot_for_item      = lambda name: globals().get("slot_for_item_legacy", lambda *_: None)(name)
+_LEG_shield_combo_allow = lambda pclass, wname: globals().get("_shield_combo_allowed_legacy", lambda *_: True)(pclass, wname)
 
 def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
+    # 1) реестр
     it = ITEMS.get(item_name)
     if it and it.upgrade_rates:
         try:
             return int(it.upgrade_rates.get(mode, {}).get(int(next_level), 0))
         except Exception:
             pass
-    if callable(_ORIG_get_success_rate):
-        return _ORIG_get_success_rate(item_name, next_level, mode)
-    return 0
+    # 2) фоллбэк — старые таблицы
+    return int(EQUIP_CONFIG.get(item_name, {}).get(mode, {}).get(int(next_level), 0))
+
 
 def initial_level_for(template_name: str) -> int:
     it = ITEMS.get(template_name)
@@ -869,61 +855,17 @@ def initial_level_for(template_name: str) -> int:
             return int(it.start_plus or 0)
         except Exception:
             return 0
-    if callable(_ORIG_initial_level_for):
-        return _ORIG_initial_level_for(template_name)
-    return 0
-
-def slot_for_item(item_name: str) -> Optional[str]:
-    it = ITEMS.get(item_name)
-    if it is not None:
-        return it.slot
-    if callable(_ORIG_slot_for_item):
-        return _ORIG_slot_for_item(item_name)
-    return None
-
-def _shield_combo_allowed(pclass: Optional[str], weapon_name: str) -> bool:
-    """
-    Новая логика: если предмет помечен тегами 'two_handed' или 'shield_forbidden' — щит запрещён.
-    Иначе отдаём на откуп старой логике (класс-специфике), если она была.
-    """
-    it = ITEMS.get(weapon_name)
-    if it:
-        if ("two_handed" in it.tags) or ("shield_forbidden" in it.tags):
-            return False
-    # Если тегов нет/предмет не перенесён — используем прежнее поведение
-    if callable(_ORIG_shield_combo_allow):
-        return _ORIG_shield_combo_allow(pclass, weapon_name)
-    return True
-
-# Готово. Дальше код пользуется _weapon_stats_for/get_success_rate/slot_for_item/
-# initial_level_for/_shield_combo_allowed как обычно. Для перенесённых предметов
-# данные поедут из единого реестра, для остальных — из ваших текущих словарей.
-# ============================================================================ #
+    return _initial_plus_for_template(template_name)
 
 def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
     it = ITEMS.get(name)
-    if not it or not it.stats_by_level:
-        return None
-    lvl = max(0, min(9, int(level)))
-    stats = it.stats_by_level.get(lvl)
-    return stats.copy() if stats else None
-
-def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
-    it = ITEMS.get(item_name)
-    if not it or not it.upgrade_rates: return 0
-    return it.upgrade_rates.get(mode, {}).get(next_level, 0)
-
-def initial_level_for(template_name: str) -> int:
-    it = ITEMS.get(template_name)
-    if not it: 
-        # старый fallback, если не перенесли всё
-        return _initial_plus_for_template(template_name)
-    return it.start_plus or 0
-
-def slot_for_item(item_name: str) -> Optional[str]:
-    it = ITEMS.get(item_name)
-    return it.slot if it else None
-
+    if it and it.stats_by_level:
+        lvl = max(0, min(9, int(level)))
+        st = it.stats_by_level.get(lvl)
+        if st:
+            return dict(st)
+    # фоллбэк на таблицы «legacy»
+    return _weapon_stats_for_legacy(name, level)
 
 def _damage_range(dice: Dice) -> Tuple[int, int]:
     n, sides, bonus = dice
@@ -935,7 +877,7 @@ def _fmt_damage(dice: Dice) -> str:
     sign = "+" if bonus >= 0 else ""
     return f"{n}D{sides}{sign}{bonus} ({mn}–{mx})"
 
-def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
+def _weapon_stats_for_legacy(name: str, level: int) -> Optional[Dict[str, object]]:
     """
     Вернёт словарь со статами оружия:
       - 'dice': Dice  (кубики урона)
@@ -1006,7 +948,6 @@ def item_stats_lines(it, viewer_id: int | None = None) -> list[str]:
         lines.append(f"Крит. шанс: {int(st['crit'])}%")
     return lines
 
-import random
 def roll_damage(dice: Dice) -> int:
     n, sides, bonus = dice
     return sum(random.randint(1, sides) for _ in range(n)) + bonus
@@ -1244,9 +1185,9 @@ def _collect_unique_item_names() -> set[str]:
         "PRIEST_SCEPTER",
         "COMPOSITE_BOW",
         "WATER_ORB",
-        "IFRIT_ARMOR",
-        "IFRIT_ENERGY_ARMOR",
-        "IFRIT_LIGHT_ARMOR",
+        "IFRIT_ARMOR_H",
+        "IFRIT_ARMOR_A",
+        "IFRIT_ARMOR_L",
     ]:
         val = g.get(const)
         if isinstance(val, str) and val:
@@ -1515,18 +1456,20 @@ TWO_HANDED_OR_SHIELD_FORBIDDEN = {
 }
 
 def _shield_combo_allowed(pclass: Optional[str], weapon_name: str) -> bool:
-    """
-    Можно ли носить ЛЮБОЙ щит вместе с заданным оружием для конкретного класса.
-    Сначала общая двуручность, затем класс-специфика.
-    """
     if not weapon_name:
         return True
 
-    # 1) Общий запрет: двуручка/орбы/луки/ружьё не сочетаются со щитом
+    # 1) теги из реестра
+    it = ITEMS.get(weapon_name)
+    if it:
+        if ("two_handed" in it.tags) or ("shield_forbidden" in it.tags):
+            return False
+
+    # 2) общий пул двуручки/орбов/луков и т.д.
     if weapon_name in TWO_HANDED_OR_SHIELD_FORBIDDEN:
         return False
 
-    # 2) Класс-специфика (если появятся обходы общего набора)
+    # 3) класс-специфика
     if pclass == CLASS_KNIGHT and weapon_name in KNIGHT_NO_SHIELD_WEAPONS:
         return False
     if pclass == CLASS_RANGER and weapon_name in RANGER_NO_SHIELD_WEAPONS:
@@ -1922,18 +1865,22 @@ SLOT_RING = "ring"  # внутренняя метка "тип — кольцо",
 
 # маппинг имени предмета к слоту
 def slot_for_item(item_name: str) -> Optional[str]:
-    # Оружие
+    # 1) реестр
+    it = ITEMS.get(item_name)
+    if it is not None:
+        return it.slot
+    # 2) фоллбэк — большой маппинг по именам
+    # (эта часть — ваш уже существующий большой if...return для категорий)
     if item_name in {
         HALBERD, TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, ORB_SUMMONER,
-        DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD,
-        GNOME_GUN, ANGLAHEL, ARONDI, BLOOD_JAMADHARS, ORB_ZEPHYROS,
-        BROAD_SWORD,
-        # NEW:
-        BATTLE_AXE, MORGLAI, RAVEN_LONGBOW, HUNTER_BOW, BLOOD_CLEAVER, MAGE_SWORD,
-        HELL_BLADE, PRIEST_DARK_KATARS, JUPITER_ORB, PIERCING_WIND_ORB,
-        MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
+        DAMASCUS_HALBERD, JAMADHARS, IFRIT_SWORD, GNOME_GUN, ANGLAHEL, ARONDI,
+        BLOOD_JAMADHARS, ORB_ZEPHYROS, BROAD_SWORD, BATTLE_AXE, MORGLAI,
+        RAVEN_LONGBOW, HUNTER_BOW, BLOOD_CLEAVER, MAGE_SWORD, HELL_BLADE,
+        PRIEST_DARK_KATARS, JUPITER_ORB, PIERCING_WIND_ORB, MOONLIGHT_SWORD,
+        RARKI_PRECISION_SWORD,
     }:
         return SLOT_WEAPON
+    # ... (оставьте ваш существующий маппинг для остальных категорий)
 
     # Доспехи
     if item_name in {
@@ -2122,10 +2069,6 @@ def _codes_from_category(cat_name: str) -> list[str]:
             out.append(code)
     return out
 
-def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
-    table = EQUIP_CONFIG.get(item_name, {}).get(mode, {})
-    return table.get(next_level, 0)
-
 # --- базовые наборы имён для стартовых уровней ---
 WEAPON_L3 = {
     TWO_HANDED_SWORD, ELF_BOW, HELL_KATARS, ELF_SWORD, DAMASCUS_HALBERD,
@@ -2203,9 +2146,6 @@ def _initial_plus_for_template(name: str) -> int:
 
 def _is_halberd(name: Optional[str]) -> bool:
     return name in {HALBERD, DAMASCUS_HALBERD}
-
-def initial_level_for(template_name: str) -> int:
-    return _initial_plus_for_template(template_name)
 
 def _base_plus_for(name: str) -> int:
     try:
@@ -2324,46 +2264,24 @@ class ForgeStats:
     success: int = 0
     broken: int = 0
 
-@dataclass
-class ItemState:
-    name: str = HALBERD
-    level: int = 0
-    alive: bool = True
-
 # ---------- ТЕСТОВЫЙ МОНСТР (манекен) ----------
-
-from dataclasses import dataclass
-from typing import Dict, Tuple, Optional, List
 
 @dataclass
 class DummyState:
     hp: int = 100
     max_hp: int = 100
-    armor: int = 0        # плоское снижение урона
-    evasion: int = 0      # уклонение (пока не используем, зарезервировано)
-    total_hits: int = 0
-    total_damage: int = 0
-    last_rolls: List[int] = None  # последние N бросков
-    def __post_init__(self):
-        if self.last_rolls is None:
-            self.last_rolls = []
+    last_hit: str | None = None
 
-def _ensure_dummy(u: UserState):
-    # создаём контейнер манекена, если нет
+def _ensure_dummy(u: "UserState") -> DummyState:
     if not hasattr(u, "dummy") or u.dummy is None:
-        # любой простой контейнер с нужными полями — используйте свой тип, если он есть
-        u.dummy = SimpleNamespace(hp=100, max_hp=100, last_hit=None)
+        u.dummy = DummyState()
     else:
         d = u.dummy
-        # гарантируем наличие нужных атрибутов
-        if not hasattr(d, "max_hp"):
-            d.max_hp = max(getattr(d, "hp", 100), 1)
-        if not hasattr(d, "hp"):
+        if d.max_hp < 1:
+            d.max_hp = max(d.hp, 1)
+        if d.hp is None:
             d.hp = d.max_hp
-        if not hasattr(d, "last_hit"):
-            d.last_hit = None
     return u.dummy
-
 
 def _dummy_reset(u: UserState, hp: int | None = None):
     d = _ensure_dummy(u)
@@ -2438,6 +2356,18 @@ def kb_dummy(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="⬅ К экипировке", callback_data=f"u:{owner_id}:gear:open")],
     ])
 
+import uuid
+
+def _new_iid() -> str:
+    # короткий стабильный id в JSON (uuid4 без дефисов)
+    return uuid.uuid4().hex
+
+@dataclass
+class ItemState:
+    name: str
+    level: int = 0
+    alive: bool = True
+    iid: str = field(default_factory=_new_iid)  # <-- НОВОЕ: стабильный id
 
 @dataclass
 class UserState:
@@ -2505,12 +2435,14 @@ def _give_reward(u: UserState, kind: str, name: str, val: int) -> str:
         return _award_text(kind, name, val)
 
 def _item_to_dict(it: ItemState) -> dict:
-    return {"name": it.name, "level": it.level, "alive": it.alive}
+    return {"name": it.name, "level": it.level, "alive": it.alive, "iid": getattr(it, "iid", _new_iid())}
 
 def _item_from_dict(d: dict) -> ItemState:
+    iid = d.get("iid") or _new_iid()
     return ItemState(name=d.get("name", HALBERD),
                      level=int(d.get("level", 0)),
-                     alive=bool(d.get("alive", True)))
+                     alive=bool(d.get("alive", True)),
+                     iid=iid)
 
 def _user_to_dict(u: UserState) -> dict:
     return {
@@ -2522,6 +2454,17 @@ def _user_to_dict(u: UserState) -> dict:
         "equipment": {slot: (_item_to_dict(it) if it else None) for slot, it in u.equipment.items()},
         "last_item_template": u.last_item_template,  # <-- НОВОЕ
     }
+
+def find_inventory_index_by_iid(u: "UserState", iid: str) -> int:
+    for i, it in enumerate(u.inventory):
+        if getattr(it, "iid", None) == iid:
+            return i
+    return -1
+
+def get_item_by_iid(u: "UserState", iid: str) -> Optional["ItemState"]:
+    idx = find_inventory_index_by_iid(u, iid)
+    return u.inventory[idx] if idx != -1 else None
+
 
 def _user_from_dict(d: dict) -> UserState:
     it = d.get("item")
@@ -2690,7 +2633,7 @@ def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
     try:
         _ensure_log_dir()
         with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(_json.dumps({
+            f.write(json.dumps({
                 "ts": int(time.time()),
                 "chat_id": chat_id,
                 "user_id": user_id,
@@ -2924,7 +2867,7 @@ def log_user_event(chat_id: int, user_id: int, user_name: str, kind: str, action
     try:
         _ensure_log_dir()
         with open(EVENT_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(_json.dumps({
+            f.write(json.dumps({
                 "ts": ts,
                 "chat_id": chat_id,
                 "user_id": user_id,
@@ -3147,7 +3090,7 @@ async def schedule_edit(message, *, text: str, reply_markup: Optional[InlineKeyb
     EDIT_LAST_FOR_MSG[(chat_id, msg_id)] = t
     await EDIT_QUEUES[chat_id].put(t)
 
-async def set_busy_ui(message: Message, owner_id: int, user_name: str, u: UserState):
+async def set_busy_ui(message: Message, owner_id: int, user_name: str, u: "UserState"):
     # Не трогаем панель, чтобы не дёргать UI. Тост уже шлём через safe_answer выше.
     return
 
@@ -3181,7 +3124,7 @@ async def safe_answer(cq: CallbackQuery, text: str, *, show_alert: bool = False)
         raise
 
 # ---------- UI ----------
-def fmt_state(u: UserState) -> str:
+def fmt_state(u: "UserState") -> str:
     if u.item is None:
         return "Предмет не создан. Выбери, что сделать."
     if not u.item.alive:
@@ -3190,7 +3133,7 @@ def fmt_state(u: UserState) -> str:
         return f"{u.item.name}"        # без +0
     return f"{u.item.name} +{u.item.level}"
 
-def fmt_stats(u: UserState) -> str:
+def fmt_stats(u: "UserState") -> str:
     total_upgrades = u.stats.success + u.stats.broken
     luck_pct = int(round((u.stats.success * 100) / total_upgrades)) if total_upgrades > 0 else 0
     inv = f"Инвентарь: {len(u.inventory)}/{u.inv_capacity}"
@@ -3318,7 +3261,7 @@ def kb_create_category(owner_id: int, cat_index: int) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="⬅ К разделам", callback_data=f"u:{owner_id}:choose")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-def kb_main(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
+def kb_main(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
 
     # если класс не выбран — первая кнопка предлагаем выбрать
@@ -3365,7 +3308,7 @@ def kb_busy(owner_id: int) -> InlineKeyboardMarkup:
 
 INV_PAGE_SIZE = 5
 
-def inventory_text(u: UserState, page: int) -> str:
+def inventory_text(u: "UserState", page: int) -> str:
     keys = u.stacks.get(GOLDEN_KEY, 0)
     chests = u.stacks.get(GOLDEN_CHEST, 0)
     ring_scrolls = u.stacks.get(RING_SCROLL, 0)
@@ -3386,9 +3329,6 @@ def inventory_text(u: UserState, page: int) -> str:
         it = u.inventory[idx]
         lines.append(f"{idx+1}. {item_label(it)}")
     return "\n".join(lines)
-
-# сколько предметов показывать на странице в меню создания
-CR_PAGE_SIZE = 12
 
 def _category_names() -> list[str]:
      # Единая точка истины (совпадает с /help)
@@ -3411,11 +3351,7 @@ def _filter_items_for_class(code_list: List[str], class_name: Optional[str]) -> 
     pairs.sort(key=lambda t: t[1])  # по названию
     return pairs
 
-
-
-
-
-def kb_inventory(owner_id: int, u: UserState, page: int = 0) -> InlineKeyboardMarkup:
+def kb_inventory(owner_id: int, u: "UserState", page: int = 0) -> InlineKeyboardMarkup:
     rows = []
     total = len(u.inventory)
     start = page * INV_PAGE_SIZE
@@ -3437,10 +3373,13 @@ def kb_inventory(owner_id: int, u: UserState, page: int = 0) -> InlineKeyboardMa
     if nav:
         rows.append(nav)
 
-    rows.append([InlineKeyboardButton(text="🎁 Открыть Золотой сундук", callback_data=f"u:{owner_id}:chest:open")])
+    # кнопку открытия сундука показываем ТОЛЬКО если есть и ключ, и сундук
+    if u.stacks.get(GOLDEN_KEY, 0) > 0 and u.stacks.get(GOLDEN_CHEST, 0) > 0:
+        rows.append([InlineKeyboardButton(text="🎁 Открыть Золотой сундук", callback_data=f"u:{owner_id}:chest:open")])
 
     rows.append([InlineKeyboardButton(text="⬅ Вернуться к панели", callback_data=f"u:{owner_id}:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def kb_item_confirm_drop(owner_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -3458,7 +3397,7 @@ def kb_inventory_confirm_drop(owner_id: int, idx: int, page: int) -> InlineKeybo
         ]
     ])
 
-def kb_broken(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
+def kb_broken(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
     rows = []
     base = u.last_item_template
     if base and not is_unique_item(base):
@@ -3470,7 +3409,7 @@ def kb_broken(owner_id: int, u: UserState) -> InlineKeyboardMarkup:
 # наверху файла убедись, что есть:
 from typing import Optional
 
-def kb_equipment(owner_id: int, u: UserState, viewer_id: Optional[int] = None) -> InlineKeyboardMarkup:
+def kb_equipment(owner_id: int, u: "UserState", viewer_id: Optional[int] = None) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
@@ -3511,7 +3450,7 @@ def kb_equipment(owner_id: int, u: UserState, viewer_id: Optional[int] = None) -
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _pick_ring_slot(u: UserState) -> str:
+def _pick_ring_slot(u: "UserState") -> str:
     # сначала пробуем свободные…
     if u.equipment.get(SLOT_RING1) is None:
         return SLOT_RING1
@@ -3524,7 +3463,7 @@ def _pick_ring_slot(u: UserState) -> str:
 # --- набор всех щитов для единообразной проверки
 SHIELD_NAMES = {SHIELD, GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD}
 
-def equip_from_inventory(u: UserState, inv_idx: int, owner_id: int) -> Tuple[bool, str]:
+def equip_from_inventory(u: "UserState", inv_idx: int, owner_id: int) -> Tuple[bool, str]:
     if inv_idx < 0 or inv_idx >= len(u.inventory):
         return False, "Нет такого слота в инвентаре"
     it = u.inventory[inv_idx]
@@ -3569,7 +3508,7 @@ def equip_from_inventory(u: UserState, inv_idx: int, owner_id: int) -> Tuple[boo
     return True, f"Надето: {item_label(chosen)}" if not cur else f"Переодето: {item_label(chosen)} ⇄ {item_label(cur)}"
 
 
-def equip_current_item(u: UserState, owner_id: int) -> Tuple[bool, str]:
+def equip_current_item(u: "UserState", owner_id: int) -> Tuple[bool, str]:
     if u.item is None:
         return False, "В руках нет предмета"
     if not u.item.alive:
@@ -3611,7 +3550,7 @@ def equip_current_item(u: UserState, owner_id: int) -> Tuple[bool, str]:
         return True, f"Надето: {item_label(putting_on)}"
 
 
-def _can_equip_in_slot(u: UserState, it: ItemState, slot: str, owner_id: int) -> Tuple[bool, str]:
+def _can_equip_in_slot(u: "UserState", it: ItemState, slot: str, owner_id: int) -> Tuple[bool, str]:
     """Проверяет: подходит ли предмет для слота и класса + ограничения со щитом и «рыцарь+алебарда»."""
     if not it or not it.alive:
         return False, "Сломанный или пустой предмет"
@@ -3649,7 +3588,7 @@ def _can_equip_in_slot(u: UserState, it: ItemState, slot: str, owner_id: int) ->
     return True, ""
 
 
-def _candidate_items_for_slot(u: UserState, slot: str, owner_id: int) -> Tuple[List[Tuple[int, ItemState]], Optional[ItemState]]:
+def _candidate_items_for_slot(u: "UserState", slot: str, owner_id: int) -> Tuple[List[Tuple[int, ItemState]], Optional[ItemState]]:
     """
     Возвращает:
       - список из инвентаря: [(inv_index, item), ...] подходящих предметов
@@ -3675,7 +3614,12 @@ def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_
         return False, "Нет такого слота инвентаря"
 
     new_item = u.inventory[inv_idx]
-    # тут проверь совместимость new_item со слотом...
+
+    # Проверка соответствия слоту/классу/комбо-ограничений
+    ok, reason = _can_equip_in_slot(u, new_item, slot, owner_id)
+    if not ok:
+        return False, reason
+
 
     old = u.equipment.get(slot)
     # если в слоте уже что-то есть — нужно место под старый предмет
@@ -3723,7 +3667,7 @@ def unequip_to_inventory(u: "UserState", slot: str) -> tuple[bool, str]:
 
 
 
-def equip_from_hand_to_slot(u: UserState, slot: str, owner_id: int) -> Tuple[bool, str]:
+def equip_from_hand_to_slot(u: "UserState", slot: str, owner_id: int) -> Tuple[bool, str]:
     """Надеть предмет из руки в указанный слот (обмен с текущим в слоте)."""
     if u.item is None:
         return False, "В руках нет предмета"
@@ -3760,7 +3704,7 @@ def set_announce_route(src_chat_id: int, dst_chat_id: int, dst_topic_id: int = 0
 
 
 
-def _equipment_summary(u: UserState, viewer_id: int | None = None) -> str:
+def _equipment_summary(u: "UserState", viewer_id: int | None = None) -> str:
     lines = []
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
@@ -3777,7 +3721,7 @@ def _equipment_summary(u: UserState, viewer_id: int | None = None) -> str:
 
 PICK_PAGE_SIZE = 6
 
-def kb_pick_for_slot(owner_id: int, u: UserState, slot: str, page: int,
+def kb_pick_for_slot(owner_id: int, u: "UserState", slot: str, page: int,
                      inv_candidates: List[Tuple[int, ItemState]],
                      hand_candidate: Optional[ItemState]) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
@@ -3820,7 +3764,7 @@ def kb_pick_for_slot(owner_id: int, u: UserState, slot: str, page: int,
 
 
 
-def panel_text(user_name: str, u: UserState, *, best_text: Optional[str] = None,
+def panel_text(user_name: str, u: "UserState", *, best_text: Optional[str] = None,
                player_class: Optional[str] = None, owner_id: Optional[int] = None) -> str:
     if player_class is None and owner_id is not None:
         try:
@@ -4176,7 +4120,7 @@ async def cmd_lucktop_all(m: Message):
 
 # --- imports ---
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeChatMember, Message
-from aiogram.enums import ChatType
+from aiogram.enums import ChatType, ParseMode
 
 # --- /admin (единый корректный хендлер) ---
 @router.message(Command("admin"))
@@ -4205,6 +4149,7 @@ async def cmd_admin(m: Message):
         BotCommand(command="arecentup", description="Последние удачные апы"),
         BotCommand(command="achest", description="Последние сундуки"),
         BotCommand(command="atop", description="Топ по +9"),
+        BotCommand(command="atop9", description="Топ по +9"),
     ]
 
     # Узкий скоуп: только этому админу
@@ -4242,7 +4187,7 @@ async def cmd_admin(m: Message):
         "/ahall — последние успехи +7..+9\n"
         "/arecentup — последние удачные апы\n"
         "/achest — последние открытия сундуков\n"
-        "/atop — топ по +9\n"
+        "/atop9 — топ по +9\n"
     )
     await m.reply(admin_help)
 
@@ -4285,7 +4230,7 @@ async def cmd_setannounce(m: Message):
 
 
 
-@router.message(Command("atop9"))
+@router.message(Command("atop", "atop9"))
 async def cmd_atop9(m: Message):
     if not is_admin(m.from_user.id):
         await m.reply("Команда недоступна.")
@@ -4552,7 +4497,7 @@ async def cmd_grant_help(m: Message):
         for line in lines:
             # +1 за перевод строки
             if total + len(line) + 1 > 3500:
-                await m.reply("\n".join(chunk))
+                await m.reply("\n".join(chunk), parse_mode=ParseMode.HTML)
                 chunk = []
                 total = 0
             chunk.append(line)
@@ -4581,14 +4526,14 @@ def _fetch_chat_user_ids(chat_id: int) -> list[int]:
 # ---------- АДМИН: массовая выдача всем игрокам глобально (one-per-user) ----------
 
 def _fetch_all_user_ids_global() -> list[int]:
-    """Список всех уникальных игроков из players_global."""
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        cur.execute("SELECT user_id FROM players_global")
+        cur.execute("SELECT DISTINCT user_id FROM players_global")
         return [int(r[0]) for r in cur.fetchall()]
     finally:
         con.close()
+
 
 def _fetch_latest_chat_for_user(user_id: int) -> Optional[int]:
     """
@@ -4809,8 +4754,8 @@ async def cmd_gear(message: Message):
     u = load_user_state(chat_id, owner_id)
     text = "Экипировка:\n" + _equipment_summary(u, viewer_id=owner_id)
     await message.answer(text, reply_markup=kb_equipment(owner_id, u))
-# Мягкий «анти-залип»: на чисто навигационных действиях снимаем busy
-    if u.busy and action in {"st", "back"}:
+    # Мягкий «анти-залип»: снимаем busy при ручном входе в /gear
+    if u.busy:
         u.busy = False
         save_user_state(chat_id, owner_id)
 
@@ -4927,13 +4872,13 @@ async def cmd_ulog(m: Message):
     total_len = 0
     for line in lines:
         if total_len + len(line) + 1 > 3500:
-            await m.reply("\n".join(chunk))
+            await m.reply("\n".join(chunk), parse_mode=ParseMode.HTML)
             chunk = []
             total_len = 0
         chunk.append(line)
         total_len += len(line) + 1
     if chunk:
-        await m.reply("\n".join(chunk))
+        await m.reply("\n".join(chunk), parse_mode=ParseMode.HTML)
 
 TRADE_CB = "tr"   # уникальный префикс для обмена
 
@@ -4942,8 +4887,6 @@ TRADE_CB = "tr"   # уникальный префикс для обмена
 # display_name, ensure_player, load_user_state, save_user_state, item_label, safe_answer,
 # а также константы GOLDEN_KEY, GOLDEN_CHEST, RING_SCROLL.
 
-from dataclasses import dataclass, field
-from typing import Optional, Dict, Tuple, List
 import asyncio, time, re, sqlite3
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery
 from aiogram.filters import Command
@@ -5010,6 +4953,13 @@ def _trade_for_user(uid: int) -> Optional[Trade]:
             return t
     return None
 
+TRADE_COMMIT_LOCKS: Dict[Tuple[int,int], asyncio.Lock] = {}
+
+def _trade_lock(key: Tuple[int,int]) -> asyncio.Lock:
+    if key not in TRADE_COMMIT_LOCKS:
+        TRADE_COMMIT_LOCKS[key] = asyncio.Lock()
+    return TRADE_COMMIT_LOCKS[key]
+
 def is_user_locked_by_trade(uid: int) -> bool:
     t = _trade_for_user(uid)
     if not t or t.phase in ("done", "cancel"):
@@ -5037,9 +4987,12 @@ async def _pm_edit(uid: int, msg_id: Optional[int], text: str, *, reply_markup=N
         return msg_id
     try:
         await BOT_SINGLETON.edit_message_text(chat_id=uid, message_id=msg_id, text=text, reply_markup=reply_markup)
-    except Exception:
-        # молча игнорируем (сообщение могло быть удалено пользователем)
-        pass
+    except Exception as e:
+        # сообщение могло быть удалено пользователем — логируем на debug
+        try:
+            logging.debug("pm_edit failed for %s:%s — %s", uid, msg_id, e)
+        except Exception:
+            pass
     return msg_id
 
 def _panel_payload(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
@@ -5164,8 +5117,7 @@ def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
         it = u.inventory[i]
         rows.append([
             InlineKeyboardButton(
-                text=item_label(it),
-                callback_data=f"{TRADE_CB}:pick:toggle:inv:{i}",
+                text=item_label(it),                                                        callback_data=f"{TRADE_CB}:pick:toggle:inv:{it.iid}",
             )
         ])
 
@@ -5226,8 +5178,10 @@ def _render_panel(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
                     if u.item and getattr(u.item, "alive", True):
                         out.append(item_label(u.item))
                 elif k == "inv":
-                    if 0 <= idx < len(u.inventory):
-                        out.append(item_label(u.inventory[idx]))
+                    # idx теперь строковый iid
+                    it = get_item_by_iid(u, idx)
+                    if it:
+                        out.append(item_label(it))
             elif len(off) == 3:
                 k, name, qty = off
                 if k == "stack" and int(qty) > 0:
@@ -5359,6 +5313,46 @@ def find_user_id_by_nick(nickname: str) -> Optional[int]:
         return int(row[0]) if row else None
     finally:
         con.close()
+
+def migrate_assign_iids():
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT user_id, chat_id, data FROM states")
+        rows = cur.fetchall()
+        updated = 0
+        for uid, chat_id, data in rows:
+            try:
+                d = json.loads(data)
+                changed = False
+                def ensure_iid(obj):
+                    nonlocal changed
+                    if obj is None:
+                        return
+                    if "iid" not in obj or not obj["iid"]:
+                        obj["iid"] = uuid.uuid4().hex
+                        changed = True
+                # hand
+                ensure_iid(d.get("item"))
+                # inv
+                for it in d.get("inventory", []):
+                    ensure_iid(it)
+                # equipment
+                eq = d.get("equipment") or {}
+                for k, it in eq.items():
+                    ensure_iid(it)
+                if changed:
+                    new_data = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+                    cur.execute("""REPLACE INTO states(user_id, chat_id, data) VALUES(?, ?, ?)""",
+                                (uid, chat_id, new_data))
+                    updated += 1
+            except Exception:
+                continue
+        con.commit()
+        print(f"iid-migration: updated {updated} rows")
+    finally:
+        con.close()
+
 
 def _ascii_histogram(values: list[int], bins: int = 10, width: int = 24) -> str:
     if not values:
@@ -5598,13 +5592,10 @@ async def trade_callbacks(cq: CallbackQuery):
             if what == "inv":
                 if len(parts) < 5:
                     await safe_answer(cq, "Нет индекса", show_alert=True); return
-                try:
-                    idx = int(parts[4])
-                except Exception:
-                    await safe_answer(cq, "Неверный индекс", show_alert=True); return
-                if not (0 <= idx < len(u.inventory)):
-                    await safe_answer(cq, "Нет такого слота", show_alert=True); return
-                key_tuple = ("inv", idx)
+                iid = parts[4]
+                if not get_item_by_iid(u, iid):
+                    await safe_answer(cq, "Предмет не найден (возможно, перемещён/удалён)", show_alert=True); return
+                key_tuple = ("inv", iid)
                 if key_tuple in my_offers:
                     my_offers = [x for x in my_offers if x != key_tuple]
                 else:
@@ -5708,110 +5699,121 @@ async def trade_callbacks(cq: CallbackQuery):
         await _update_self_panel(t, user_id)
         await safe_answer(cq, "Готово")
 
+        # ✅ ОБА подтвердили → коммит сделки
         if t.a_confirmed and t.b_confirmed:
-            chat_id = t.src_chat_id
-            ua = load_user_state(chat_id, t.a_id)
-            ub = load_user_state(chat_id, t.b_id)
-
-            # забрать предметы (инв по убыв. индексу; рука — если жива)
-            def _take_many(u: "UserState", offers: List[Tuple]) -> List["ItemState"]:
-                hand = [o for o in offers if isinstance(o, tuple) and len(o) == 2 and o[0] == "hand"]
-                invs = sorted([o[1] for o in offers if isinstance(o, tuple) and len(o) == 2 and o[0] == "inv"], reverse=True)
-                out: List["ItemState"] = []
-                for idx in invs:
-                    if 0 <= idx < len(u.inventory):
-                        out.append(u.inventory.pop(idx))
-                if hand and u.item and getattr(u.item, "alive", True):
-                    out.append(u.item); u.item = None
-                return out
-
-            # собрать выбранные стэки (не списываем здесь)
-            def _take_stacks(u: "UserState", offers: List[Tuple]) -> Dict[str, int]:
-                res: Dict[str, int] = {}
-                for off in offers:
-                    if isinstance(off, tuple) and len(off) == 3 and off[0] == "stack":
-                        name, qty = off[1], int(off[2])
-                        if qty > 0:
-                            res[name] = res.get(name, 0) + qty
-                return res
-
-            a_items = _take_many(ua, t.a_offers)
-            b_items = _take_many(ub, t.b_offers)
-            a_stacks = _take_stacks(ua, t.a_offers)  # {name: qty}
-            b_stacks = _take_stacks(ub, t.b_offers)
-
-            # проверим, что у отдающих хватает стэков
-            for name, qty in a_stacks.items():
-                if int(ua.stacks.get(name, 0)) < qty:
-                    t.phase = "cancel"
-                    await _update_both_panels(t, create_missing=False)
-                    TRADES.pop(key, None)
-                    return
-            for name, qty in b_stacks.items():
-                if int(ub.stacks.get(name, 0)) < qty:
-                    t.phase = "cancel"
-                    await _update_both_panels(t, create_missing=False)
-                    TRADES.pop(key, None)
+            async with _trade_lock(key):
+                t2 = TRADES.get(key)
+                if not t2 or t2.phase != "confirm":
                     return
 
-            # списываем у отдающих стэки
-            for name, qty in a_stacks.items():
-                ua.stacks[name] = int(ua.stacks.get(name, 0)) - qty
-            for name, qty in b_stacks.items():
-                ub.stacks[name] = int(ub.stacks.get(name, 0)) - qty
+                chat_id = t2.src_chat_id
+                ua = load_user_state(chat_id, t2.a_id)
+                ub = load_user_state(chat_id, t2.b_id)
 
-            # проверка места (только для вещей, стэки места не занимают)
-            if len(ub.inventory) + len(a_items) > ub.inv_capacity:
-                # откат A-вещей
-                for it in reversed(a_items):
-                    if len(ua.inventory) < ua.inv_capacity:
-                        ua.inventory.append(it)
-                    elif ua.item is None and getattr(it, "alive", True):
-                        ua.item = it
-                    else:
-                        ua.inventory.append(it)
-                # откат списанных стэков A
+                # Helpers (unchanged), but use t2 instead of t
+                def _take_many(u: "UserState", offers: List[Tuple]) -> List["ItemState"]:
+                    hand = any(isinstance(o, tuple) and len(o) == 2 and o[0] == "hand" for o in offers)
+                    inv_iids = [o[1] for o in offers if isinstance(o, tuple) and len(o) == 2 and o[0] == "inv"]
+                    out: List["ItemState"] = []
+                    for iid in inv_iids:
+                        idx = find_inventory_index_by_iid(u, iid)
+                        if idx != -1:
+                            out.append(u.inventory.pop(idx))
+                    if hand and u.item and getattr(u.item, "alive", True):
+                        out.append(u.item); u.item = None
+                    return out
+
+                def _take_stacks(u: "UserState", offers: List[Tuple]) -> Dict[str, int]:
+                    res: Dict[str, int] = {}
+                    for off in offers:
+                        if isinstance(off, tuple) and len(off) == 3 and off[0] == "stack":
+                            name, qty = off[1], int(off[2])
+                            if qty > 0:
+                                res[name] = res.get(name, 0) + qty
+                    return res
+
+                # Re-compute from current offers
+                a_items = _take_many(ua, t2.a_offers)
+                b_items = _take_many(ub, t2.b_offers)
+                a_stacks = _take_stacks(ua, t2.a_offers)
+                b_stacks = _take_stacks(ub, t2.b_offers)
+
+                # Validate stacks
                 for name, qty in a_stacks.items():
-                    ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
-                t.phase = "cancel"
-                await _update_both_panels(t, create_missing=False)
-                TRADES.pop(key, None)
-                save_user_state(chat_id, t.a_id); save_user_state(chat_id, t.b_id)
-                return
-
-            if len(ua.inventory) + len(b_items) > ua.inv_capacity:
-                # откат B-вещей
-                for it in reversed(b_items):
-                    if len(ub.inventory) < ub.inv_capacity:
-                        ub.inventory.append(it)
-                    elif ub.item is None and getattr(it, "alive", True):
-                        ub.item = it
-                    else:
-                        ub.inventory.append(it)
-                # откат списанных стэков B
+                    if int(ua.stacks.get(name, 0)) < qty:
+                        t2.phase = "cancel"
+                        await _update_both_panels(t2, create_missing=False)
+                        TRADES.pop(key, None); TRADE_TIMEOUT_TASKS.pop(key, None); TRADE_COMMIT_LOCKS.pop(key, None)
+                        return
                 for name, qty in b_stacks.items():
+                    if int(ub.stacks.get(name, 0)) < qty:
+                        t2.phase = "cancel"
+                        await _update_both_panels(t2, create_missing=False)
+                        TRADES.pop(key, None); TRADE_TIMEOUT_TASKS.pop(key, None); TRADE_COMMIT_LOCKS.pop(key, None)
+                        return
+
+                # Deduct stacks from givers
+                for name, qty in a_stacks.items():
+                    ua.stacks[name] = int(ua.stacks.get(name, 0)) - qty
+                for name, qty in b_stacks.items():
+                    ub.stacks[name] = int(ub.stacks.get(name, 0)) - qty
+
+                # Capacity checks (items only)
+                if len(ub.inventory) + len(a_items) > ub.inv_capacity:
+                    # rollback A items & stacks
+                    for it in reversed(a_items):
+                        if len(ua.inventory) < ua.inv_capacity:
+                            ua.inventory.append(it)
+                        elif ua.item is None and getattr(it, "alive", True):
+                            ua.item = it
+                        else:
+                            ua.inventory.append(it)
+                    for name, qty in a_stacks.items():
+                        ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
+
+                    t2.phase = "cancel"
+                    await _update_both_panels(t2, create_missing=False)
+                    TRADES.pop(key, None); TRADE_TIMEOUT_TASKS.pop(key, None); TRADE_COMMIT_LOCKS.pop(key, None)
+                    save_user_state(chat_id, t2.a_id); save_user_state(chat_id, t2.b_id)
+                    return
+
+                if len(ua.inventory) + len(b_items) > ua.inv_capacity:
+                    # rollback B items & stacks
+                    for it in reversed(b_items):
+                        if len(ub.inventory) < ub.inv_capacity:
+                            ub.inventory.append(it)
+                        elif ub.item is None and getattr(it, "alive", True):
+                            ub.item = it
+                        else:
+                            ub.inventory.append(it)
+                    for name, qty in b_stacks.items():
+                        ub.stacks[name] = int(ub.stacks.get(name, 0)) + qty
+
+                    t2.phase = "cancel"
+                    await _update_both_panels(t2, create_missing=False)
+                    TRADES.pop(key, None); TRADE_TIMEOUT_TASKS.pop(key, None); TRADE_COMMIT_LOCKS.pop(key, None)
+                    save_user_state(chat_id, t2.a_id); save_user_state(chat_id, t2.b_id)
+                    return
+
+                # Commit: grant items/stacks
+                for it in b_items:
+                    ua.inventory.append(it)
+                for it in a_items:
+                    ub.inventory.append(it)
+                for name, qty in b_stacks.items():
+                    ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
+                for name, qty in a_stacks.items():
                     ub.stacks[name] = int(ub.stacks.get(name, 0)) + qty
-                t.phase = "cancel"
-                await _update_both_panels(t, create_missing=False)
+
+                save_user_state(chat_id, t2.a_id); save_user_state(chat_id, t2.b_id)
+
+                t2.phase = "done"
+                await _update_both_panels(t2, create_missing=False)
+
                 TRADES.pop(key, None)
-                save_user_state(chat_id, t.a_id); save_user_state(chat_id, t.b_id)
+                TRADE_TIMEOUT_TASKS.pop(key, None)
+                TRADE_COMMIT_LOCKS.pop(key, None)
                 return
-
-            # выдача вещей
-            for it in b_items: ua.inventory.append(it)
-            for it in a_items: ub.inventory.append(it)
-            # выдача стэков
-            for name, qty in b_stacks.items():
-                ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
-            for name, qty in a_stacks.items():
-                ub.stacks[name] = int(ub.stacks.get(name, 0)) + qty
-
-            save_user_state(chat_id, t.a_id); save_user_state(chat_id, t.b_id)
-
-            t.phase = "done"
-            await _update_both_panels(t, create_missing=False)
-            TRADES.pop(key, None)
-        return
 
     await safe_answer(cq, "Ок")
 
@@ -5866,7 +5868,6 @@ async def callbacks(cq: CallbackQuery):
                 ("gear", "open"),
                 ("gear", "noop"),
                 ("gear", "choose"),
-                ("gear", "replace"),
             }
             MUTATING_PREFIXES = {"gear:use", "gear:unequip", "inv:take", "inv:drop"}
             action_mode_pair = (action, mode)
@@ -6758,13 +6759,6 @@ async def callbacks(cq: CallbackQuery):
                 # Определяем награду ДО списания ресурсов
                 tier = _weighted_choice(CHEST_TIER_WEIGHTS)
                 kind, name_reward, val = random.choice(CHEST_REWARDS[tier])
-
-                legendary_drop_text = None
-                if tier == "legendary":
-                    if kind == "stack":
-                        legendary_drop_text = f"🌟 ЛЕГЕНДАРНО! Выпало: {name_reward} ×{val}"
-                    else:
-                        legendary_drop_text = f"🌟 ЛЕГЕНДАРНО! Выпало: {name_reward}"
 
                 # Доп. защита
                 if kind == "equip" and len(u.inventory) >= u.inv_capacity:
