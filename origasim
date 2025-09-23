@@ -719,11 +719,211 @@ EQUIP_CONFIG = {
 }
 
 
-# ===== СТАТЫ ОРУЖИЯ =====
-from typing import Optional, Tuple, Dict
+# === ЕДИНЫЙ РЕЕСТР ПРЕДМЕТОВ (drop-in) =======================================
+# ВСТАВЬТЕ этот блок один раз. Он НЕ ломает старые структуры — лишь добавляет
+# новый «источник правды» и мягко переопределяет функции с безопасным fallback.
 
-# dice = (кол-во_кубов, грани, бонус)
-Dice = Tuple[int, int, int]
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple, List, Literal
+
+# Используем вашу же нотацию Dice (n, sides, bonus)
+try:
+    Dice  # уже объявлен выше?
+except NameError:  # на случай вставки очень высоко
+    Dice = Tuple[int, int, int]
+
+LvlStats = Dict[int, Dict[str, int | Dice]]  # level → {"dice": Dice, "acc": int, "crit": int?}
+Rates    = Dict[str, Dict[int, int]]         # "normal"|"blessed" → {to_level: pct}
+Slot     = Literal["weapon","armor","helmet","gloves","boots","cloak","gear","ring"]
+
+@dataclass(frozen=True)
+class ItemDef:
+    name: str
+    slot: Slot
+    category: str
+    tags: frozenset[str] = frozenset()         # например: {"two_handed","shield_forbidden","unique"}
+    start_plus: int = 0                        # стартовый «+»
+    min_chest_plus: Optional[int] = None       # если сундуковый уник
+    grant_code: Optional[str] = None           # код для GRANT/справок
+    upgrade_rates: Optional[Rates] = None      # шансы апа
+    stats_by_level: Optional[LvlStats] = None  # боевые статы по уровням
+    class_allow: Optional[Dict[str, bool]] = None  # точечные исключения (не обязательно)
+
+ITEMS: Dict[str, ItemDef] = {}
+
+def add_item(it: ItemDef):
+    ITEMS[it.name] = it
+
+# --- Профили шансов (чтобы не дублировать цифры в каждом предмете) -----------
+PROFILE_WEAPON_A = {
+    "normal":  {1:100,2:100,3:100,4:33,5:25,6:20,7:16,8:14,9:12},
+    "blessed": {1:100,2:100,3:100,4:50,5:33,6:25,7:20,8:16,9:14},
+}
+PROFILE_HELL_KATARS = {
+    "normal":  {1:100,2:100,3:100,4:33,5:33,6:25,7:20,8:14,9:11},
+    "blessed": {1:100,2:100,3:100,4:50,5:50,6:33,7:25,8:16,9:12},
+}
+
+# --- Пример заполнения: ДВУРУЧНЫЙ МЕЧ + АДСКИЕ КАТАРЫ ------------------------
+# (остальные предметы можно постепенно переносить сюда — старые таблицы при этом
+#  продолжают работать для тех, кого ещё не перенесли)
+
+add_item(ItemDef(
+    name=TWO_HANDED_SWORD,
+    slot="weapon",
+    category="Оружие",
+    tags=frozenset({"two_handed","shield_forbidden"}),
+    start_plus=3,
+    grant_code="ts",
+    upgrade_rates=PROFILE_WEAPON_A,
+    # Новые статы (из вашего актуального варианта)
+    stats_by_level={
+        0: {"dice": (2, 7,  1), "acc":  1},
+        1: {"dice": (2, 7,  2), "acc":  1},
+        2: {"dice": (2, 7,  3), "acc":  2},
+        3: {"dice": (2, 7,  5), "acc":  3},
+        4: {"dice": (2, 8,  7), "acc":  4},
+        5: {"dice": (2, 9,  9), "acc":  6},
+        6: {"dice": (2,11, 11), "acc":  8},
+        7: {"dice": (2,13, 14), "acc": 10},
+        8: {"dice": (3,12, 14), "acc": 12},
+        9: {"dice": (4,12, 14), "acc": 14},
+    }
+))
+
+add_item(ItemDef(
+    name=HELL_KATARS,
+    slot="weapon",
+    category="Оружие",
+    tags=frozenset({"dual"}),
+    start_plus=3,
+    grant_code="katars",
+    upgrade_rates=PROFILE_HELL_KATARS,
+    stats_by_level={
+        0: {"dice": (2, 7,  0), "acc":  1, "crit": 24},
+        1: {"dice": (2, 7,  1), "acc":  2, "crit": 27},
+        2: {"dice": (2, 7,  2), "acc":  3, "crit": 30},
+        3: {"dice": (2, 7,  3), "acc":  4, "crit": 33},
+        4: {"dice": (2, 8,  5), "acc":  6, "crit": 36},
+        5: {"dice": (2, 9,  7), "acc":  8, "crit": 39},
+        6: {"dice": (2,10,  9), "acc": 11, "crit": 42},
+        7: {"dice": (2,11, 11), "acc": 13, "crit": 45},
+        8: {"dice": (2,12, 13), "acc": 15, "crit": 48},
+        9: {"dice": (3,12, 13), "acc": 17, "crit": 51},
+    }
+))
+
+# --- Автогенерация удобных структур (не ломает старые) -----------------------
+from collections import defaultdict
+
+NEW_CODE_TO_ITEM = {it.grant_code: name for name, it in ITEMS.items() if it.grant_code}
+NEW_ITEM_TO_CODE = {v: k for k, v in NEW_CODE_TO_ITEM.items()}
+
+NEW_CATEGORIES = defaultdict(list)
+for name, it in ITEMS.items():
+    NEW_CATEGORIES[it.category].append(name)
+NEW_CATEGORIES = dict(NEW_CATEGORIES)
+
+NEW_CATEGORY_BY_ITEM = {name: it.category for name, it in ITEMS.items()}
+NEW_ALL_ITEMS = set(ITEMS.keys())
+
+NEW_UNIQUE_ITEMS_NOTIFY = {name for name, it in ITEMS.items() if "unique" in it.tags}
+NEW_CHEST_UNIQUE_MIN_LVL = {name: it.min_chest_plus for name, it in ITEMS.items() if it.min_chest_plus is not None}
+
+# --- ПЕРЕХВАТЫ ФУНКЦИЙ: сперва читаем из реестра, затем fallback -------------
+# Сохраняем оригиналы, если они уже объявлены выше в файле.
+_ORIG_weapon_stats_for   = globals().get("_weapon_stats_for")
+_ORIG_get_success_rate   = globals().get("get_success_rate")
+_ORIG_initial_level_for  = globals().get("initial_level_for")
+_ORIG_slot_for_item      = globals().get("slot_for_item")
+_ORIG_shield_combo_allow = globals().get("_shield_combo_allowed")
+
+def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
+    it = ITEMS.get(name)
+    if it and it.stats_by_level:
+        lvl = max(0, min(9, int(level)))
+        stats = it.stats_by_level.get(lvl)
+        if stats:
+            # Возвращаем копию, чтобы снаружи никто не мутировал реестр
+            return dict(stats)
+    # fallback к старой версии, если предмет ещё не перенесён
+    if callable(_ORIG_weapon_stats_for):
+        return _ORIG_weapon_stats_for(name, level)
+    return None
+
+def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
+    it = ITEMS.get(item_name)
+    if it and it.upgrade_rates:
+        try:
+            return int(it.upgrade_rates.get(mode, {}).get(int(next_level), 0))
+        except Exception:
+            pass
+    if callable(_ORIG_get_success_rate):
+        return _ORIG_get_success_rate(item_name, next_level, mode)
+    return 0
+
+def initial_level_for(template_name: str) -> int:
+    it = ITEMS.get(template_name)
+    if it is not None:
+        try:
+            return int(it.start_plus or 0)
+        except Exception:
+            return 0
+    if callable(_ORIG_initial_level_for):
+        return _ORIG_initial_level_for(template_name)
+    return 0
+
+def slot_for_item(item_name: str) -> Optional[str]:
+    it = ITEMS.get(item_name)
+    if it is not None:
+        return it.slot
+    if callable(_ORIG_slot_for_item):
+        return _ORIG_slot_for_item(item_name)
+    return None
+
+def _shield_combo_allowed(pclass: Optional[str], weapon_name: str) -> bool:
+    """
+    Новая логика: если предмет помечен тегами 'two_handed' или 'shield_forbidden' — щит запрещён.
+    Иначе отдаём на откуп старой логике (класс-специфике), если она была.
+    """
+    it = ITEMS.get(weapon_name)
+    if it:
+        if ("two_handed" in it.tags) or ("shield_forbidden" in it.tags):
+            return False
+    # Если тегов нет/предмет не перенесён — используем прежнее поведение
+    if callable(_ORIG_shield_combo_allow):
+        return _ORIG_shield_combo_allow(pclass, weapon_name)
+    return True
+
+# Готово. Дальше код пользуется _weapon_stats_for/get_success_rate/slot_for_item/
+# initial_level_for/_shield_combo_allowed как обычно. Для перенесённых предметов
+# данные поедут из единого реестра, для остальных — из ваших текущих словарей.
+# ============================================================================ #
+
+def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
+    it = ITEMS.get(name)
+    if not it or not it.stats_by_level:
+        return None
+    lvl = max(0, min(9, int(level)))
+    stats = it.stats_by_level.get(lvl)
+    return stats.copy() if stats else None
+
+def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
+    it = ITEMS.get(item_name)
+    if not it or not it.upgrade_rates: return 0
+    return it.upgrade_rates.get(mode, {}).get(next_level, 0)
+
+def initial_level_for(template_name: str) -> int:
+    it = ITEMS.get(template_name)
+    if not it: 
+        # старый fallback, если не перенесли всё
+        return _initial_plus_for_template(template_name)
+    return it.start_plus or 0
+
+def slot_for_item(item_name: str) -> Optional[str]:
+    it = ITEMS.get(item_name)
+    return it.slot if it else None
+
 
 def _damage_range(dice: Dice) -> Tuple[int, int]:
     n, sides, bonus = dice
