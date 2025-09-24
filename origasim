@@ -770,11 +770,12 @@ add_item(ItemDef(
     name=TWO_HANDED_SWORD,
     slot="weapon",
     category="Оружие",
-    tags=frozenset({"two_handed","shield_forbidden"}),
+    # ВАЖНО: two_handed оставляем как информационный тег,
+    # НО он больше не запрещает щит. shield_forbidden тут НЕ ставим.
+    tags=frozenset({"two_handed"}),
     start_plus=3,
     grant_code="ts",
     upgrade_rates=PROFILE_WEAPON_A,
-    # Новые статы (из вашего актуального варианта)
     stats_by_level={
         0: {"dice": (2, 7,  1), "acc":  1},
         1: {"dice": (2, 7,  2), "acc":  1},
@@ -1428,7 +1429,6 @@ SUMMONER_NO_SHIELD_WEAPONS = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_
 # общий пул «явно двуручного/несовместимого со щитом» оружия
 TWO_HANDED_OR_SHIELD_FORBIDDEN = {
     HALBERD, DAMASCUS_HALBERD,            # алебарды
-    TWO_HANDED_SWORD,                     # двуручный меч
     ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW,   # луки
     GNOME_GUN,                            # ружьё
     ORB_SUMMONER, ORB_ZEPHYROS,           # орбы
@@ -1540,16 +1540,26 @@ CLASS_ALLOWED[CLASS_SUMMONER]|= {WATER_ORB, IFRIT_ARMOR_L}
 
 
 def _shield_combo_allowed(pclass: Optional[str], weapon_name: str) -> bool:
+    """
+    Возвращает, можно ли носить ЩИТ (или другой shield-тип gear) с данным оружием.
+    Правила:
+      - ЯВНЫЙ запрет только через тег 'shield_forbidden' или через предопределённые наборы
+        (алебарды, луки, ружьё, орбы).
+      - Тег 'two_handed' САМ ПО СЕБЕ ничего не запрещает (информационный).
+      - Класс-специфика остаётся.
+    """
     if not weapon_name:
         return True
 
     # 1) теги из реестра
     it = ITEMS.get(weapon_name)
     if it:
-        if ("two_handed" in it.tags) or ("shield_forbidden" in it.tags):
+        # РЕАЛЬНЫЙ запрет только явным тегом 'shield_forbidden'
+        if "shield_forbidden" in it.tags:
             return False
+        # 'two_handed' теперь не запрещает щит автоматически
 
-    # 2) общий пул двуручки/орбов/луков и т.д.
+    # 2) общий пул явно несовместимого со щитом оружия
     if weapon_name in TWO_HANDED_OR_SHIELD_FORBIDDEN:
         return False
 
@@ -2254,23 +2264,20 @@ def _label_with_base_plus(item_name: str) -> str:
     return f"{item_name}+{bp}" if bp > 0 else item_name
 
 
-# ---------- никнеймы игроков ----------
+# сверху
 NICK_MIN = 3
 NICK_MAX = 20
-NICK_ALLOWED = "абвгдеёжзийклмнопрстуфхцчшщьыэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЬЫЭЮЯa-zA-Z0-9_-"
+
+# заменить _validate_nick на:
+import re
+_NICK_RE = re.compile(rf"^[A-Za-z0-9А-Яа-яЁё _-]{{{NICK_MIN},{NICK_MAX}}}$")
 
 def _validate_nick(nick: str) -> Optional[str]:
     nick = (nick or "").strip()
     if not (NICK_MIN <= len(nick) <= NICK_MAX):
         return f"Ник должен быть длиной от {NICK_MIN} до {NICK_MAX} символов"
-    for ch in nick:
-        if ch.isalnum():
-            continue
-        if ch in "_- ":
-            continue
-        if ch in NICK_ALLOWED:
-            continue
-        return "Недопустимые символы в нике"
+    if not _NICK_RE.match(nick):
+        return "Недопустимые символы в нике (разрешены буквы, цифры, _ и -)"
     return None
 
 def ensure_player(chat_id: int, user_id: int, fallback_name: str) -> None:
@@ -2337,7 +2344,9 @@ def set_nickname(chat_id: int, user_id: int, nickname: str) -> Optional[str]:
         con.close()
 
 def get_nickname(chat_id: int, user_id: int) -> Optional[str]:
+    # chat_id не используется — можно убрать из сигнатуры выше и здесь.
     con = sqlite3.connect(DB_PATH)
+
     try:
         cur = con.cursor()
         cur.execute("SELECT nickname FROM players_global WHERE user_id=?", (user_id,))
@@ -2442,7 +2451,7 @@ def _dummy_panel_text(name: str, u: UserState, owner_id: int) -> str:
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 def kb_dummy(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
-    d = _ensure_dummy(u)
+    _ensure_dummy(u)  # переменная d не используется
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🗡 Ударить",      callback_data=f"u:{owner_id}:dummy:hit")],
         [InlineKeyboardButton(text="🗡×10 Авто",     callback_data=f"u:{owner_id}:dummy:auto10")],
@@ -3375,10 +3384,12 @@ def kb_main(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🗑 Удалить предмет", callback_data=f"u:{owner_id}:item:dropask"),
         ])
     else:
-        if getattr(u, "last_item_template", None):
-            rows.append([
-                InlineKeyboardButton(text="✨ Получить такой же", callback_data=f"u:{owner_id}:getnewtmpl"),
-            ])
+       base = getattr(u, "last_item_template", None)
+       base_name = base if isinstance(base, str) else (getattr(base, "name", None) if base else None)
+       if base_name and is_item_creatable(base_name):
+           rows.append([
+               InlineKeyboardButton(text="✨ Получить такой же", callback_data=f"u:{owner_id}:getnewtmpl"),
+           ])
 
 
     rows.append([InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")])
@@ -3569,7 +3580,7 @@ def equip_from_inventory(u: "UserState", inv_idx: int, owner_id: int) -> Tuple[b
     if not is_item_allowed_for_class(pclass, it.name):
         return False, "Этот предмет не подходит твоему классу"
 
-    slot = resolve_slot_for_item(u, it.name)
+    slot = resolve_target_slot_for_item(it)
     if not slot:
         return False, "Этот предмет нельзя надеть"
 
@@ -3602,119 +3613,170 @@ def equip_from_inventory(u: "UserState", inv_idx: int, owner_id: int) -> Tuple[b
     u.equipment[slot] = chosen
     return True, f"Надето: {item_label(chosen)}" if not cur else f"Переодето: {item_label(chosen)} ⇄ {item_label(cur)}"
 
+# --- item → slot helpers ------------------------------------------------------
 
-def equip_current_item(u: "UserState", owner_id: int) -> Tuple[bool, str]:
-    if u.item is None:
-        return False, "В руках нет предмета"
-    if not u.item.alive:
-        return False, "Сломанный предмет нельзя надеть"
+# Оружие
+WEAPON_ITEMS = {
+    HALBERD, DAMASCUS_HALBERD, BATTLE_AXE, TWO_HANDED_SWORD,
+    ELF_SWORD, HELL_KATARS, JAMADHARS, IFRIT_SWORD, BROAD_SWORD,
+    ELF_BOW, HUNTER_BOW, RAVEN_LONGBOW,
+    BLOOD_CLEAVER, HELL_BLADE, MAGE_SWORD, PRIEST_DARK_KATARS,
+    ANGLAHEL, ARONDI, GNOME_GUN, BLOOD_JAMADHARS,
+    ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB,
+    MOONLIGHT_SWORD, RARKI_PRECISION_SWORD,
+}
 
-    pclass = get_player_class(owner_id)
-    slot = resolve_slot_for_item(u, u.item.name)
+# Левая рука / щиты / браслеты
+OFFHAND_ITEMS = {
+    SHIELD, BONE_SHIELD, REFLECTION_SHIELD,
+    ASSASSIN_BRACELET, GUARDIAN_BRACELET,
+}
+TSHIELD_ITEMS = {GUARDIAN_TOWER_SHIELD}
+
+# Броня и части
+ARMOR_ITEMS = {
+    ARMOR, CHAIN_ARMOR, DARK_ARMOR,
+    MITHRIL_HEAVY_ARMOR, MAGIC_IRON_ARMOR, MAGIC_CHAIN_ARMOR,
+    MITHRIL_LIGHT_ARMOR, VELKEN_ARMOR, GLORY_ARMOR,
+}
+HELMET_ITEMS = {HELMET, MITHRIL_HELMET, DARK_MASK, VELKEN_MASK}
+GLOVES_ITEMS = {GLOVES, MITHRIL_GLOVES, STRENGTH_GLOVES, VELKEN_GLOVES, DARK_GLOVES}
+BOOTS_ITEMS  = {BOOTS, MITHRIL_BOOTS, VELKEN_BOOTS, DARK_BOOTS}
+WINGS_ITEMS  = {WINGS, SOUL_WINGS}
+CLOAK_ITEMS  = {CLOAK_OF_PROTECTION}
+
+# --- item → slot helpers ------------------------------------------------------
+
+# ... твои наборы WEAPON_ITEMS / OFFHAND_ITEMS / и прочие остаются как есть ...
+
+# БАЗА колец (понадобится для явной мапы; расширяется функцией _is_ring)
+RING_ITEMS = {RING_STR, RING_AGI, RING_INT, RING_COPPER}
+
+# Слоты колец: поддержим любые имена, начинающиеся с "ring"
+RING_SLOT_ALIASES = {
+    "ring", "ring1", "ring2", "ring_left", "ring_right", "ring_l", "ring_r"
+}
+def is_ring_slot(slot: str | None) -> bool:
     if not slot:
-        return False, "Этот предмет нельзя надеть"
+        return False
+    return slot in RING_SLOT_ALIASES or slot.startswith("ring")
 
-    if not is_item_allowed_for_class(pclass, u.item.name):
-        return False, "Этот предмет не подходит твоему классу"
+def is_weapon_name(name: str) -> bool:
+    return name in WEAPON_ITEMS
 
-    if slot == SLOT_WEAPON:
-        cur_gear = u.equipment.get(SLOT_GEAR)
-        if pclass == CLASS_KNIGHT and _is_halberd(u.item.name):
-            if cur_gear is not None:
-                return False, "Рыцарь с алебардой не может носить снаряжение"
-        if cur_gear and cur_gear.name in SHIELD_NAMES and not _shield_combo_allowed(pclass, u.item.name):
-            return False, "Это оружие нельзя носить вместе со щитом"
+# Явная мапа «предмет → тип слота»
+ITEM_TO_SLOT: dict[str, str] = {}
+for n in WEAPON_ITEMS: ITEM_TO_SLOT[n] = "weapon"
+for n in OFFHAND_ITEMS: ITEM_TO_SLOT[n] = "offhand"
+for n in TSHIELD_ITEMS: ITEM_TO_SLOT[n] = "tshield"
+for n in ARMOR_ITEMS:   ITEM_TO_SLOT[n] = "armor"
+for n in HELMET_ITEMS:  ITEM_TO_SLOT[n] = "helmet"
+for n in GLOVES_ITEMS:  ITEM_TO_SLOT[n] = "gloves"
+for n in BOOTS_ITEMS:   ITEM_TO_SLOT[n] = "boots"
+for n in WINGS_ITEMS:   ITEM_TO_SLOT[n] = "wings"
+for n in CLOAK_ITEMS:   ITEM_TO_SLOT[n] = "cloak"
+for n in RING_ITEMS:    ITEM_TO_SLOT[n] = "ring"   # базовые кольца → тип слота ring
 
-    if slot == SLOT_GEAR:
-        cur_weapon = u.equipment.get(SLOT_WEAPON)
-        if pclass == CLASS_KNIGHT and cur_weapon and _is_halberd(cur_weapon.name):
-            return False, "Рыцарь с алебардой не может носить снаряжение"
-        if u.item.name in SHIELD_NAMES:
-            if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
-                return False, "Щит нельзя носить с выбранным оружием"
+def resolve_target_slot_for_item(item: "ItemState | str") -> str | None:
+    """
+    Возвращает ТИП слота ('weapon', 'offhand', 'armor', 'ring' ...).
+    Конкретный ring1/ring2 выбирается выше в UI-логике.
+    """
+    name = item.name if hasattr(item, "name") else str(item)
+    slot = ITEM_TO_SLOT.get(name)
+    if slot:
+        return slot
+    if _is_ring(name):
+        return "ring"
+    if is_weapon_name(name):
+        return "weapon"
+    return None
 
-    u.last_item_template = u.item.name
-    putting_on = u.item
-    cur_in_slot = u.equipment.get(slot)
-    u.equipment[slot] = putting_on
-    u.item = cur_in_slot
+# --- правила совместимости рук (двуруч/щит) ----------------------------------
 
-    if cur_in_slot:
-        return True, f"Переодето: {item_label(putting_on)} ⇄ {item_label(cur_in_slot)}"
+TWO_HANDED_WEAPONS = {HALBERD, DAMASCUS_HALBERD, BATTLE_AXE, TWO_HANDED_SWORD}
+ALLOW_SHIELD_WITH_WEAPON = {TWO_HANDED_SWORD}
+
+def is_two_handed(item_name: str) -> bool:
+    return item_name in TWO_HANDED_WEAPONS
+
+def is_offhand_slot(slot: str | None) -> bool:
+    return slot in {"offhand", "shield", "tshield"}
+
+def can_equip_in_slot(u: "UserState", item: "ItemState", slot: str | None) -> tuple[bool, str]:
+    # offhand при «жёстком» двуруче в мейн-руке
+    if is_offhand_slot(slot):
+        main = u.equipment.get("weapon")
+        if main and is_two_handed(main.name) and (main.name not in ALLOW_SHIELD_WITH_WEAPON):
+            return False, "Двуруч занимает обе руки — снимите его, чтобы надеть щит."
+        return True, ""
+    # мейн-рука двуруч
+    if slot == "weapon" and is_two_handed(item.name):
+        if item.name in ALLOW_SHIELD_WITH_WEAPON:
+            return True, ""
+        off = u.equipment.get("offhand") or u.equipment.get("shield") or u.equipment.get("tshield")
+        if off is not None:
+            return False, "Сначала снимите предмет из левой руки/щита."
+        return True, ""
+    return True, ""
+
+# --- комплексная проверка под конкретный слот --------------------------------
+
+def _can_equip_in_slot(u: "UserState", item: "ItemState", slot: str, owner_id: int) -> tuple[bool, str]:
+    name = item.name
+
+    # 1) соответствие типу слота
+    if is_ring_slot(slot):
+        # Для слотов колец требуем, чтобы сам предмет был кольцом
+        if not _is_ring(name):
+            return False, "Это не кольцо"
     else:
-        return True, f"Надето: {item_label(putting_on)}"
+        # Определяем тип предмета
+        slot_type = (
+            ITEM_TO_SLOT.get(name)
+            or ("ring"   if _is_ring(name)       else None)
+            or ("weapon" if is_weapon_name(name) else None)
+        )
+        if slot_type is None:
+            return False, "Этот предмет нельзя надеть в этот слот"
 
+        # Совместимость типов:
+        if slot in {"offhand", "shield"} and slot_type == "offhand":
+            pass  # допускаем offhand в shield
+        elif slot == "tshield" and slot_type == "tshield":
+            pass
+        elif is_ring_slot(slot) and slot_type == "ring":
+            pass  # любой слот кольца подходит
+        elif slot_type != slot:
+            return False, "Этот предмет не подходит выбранному слоту"
 
-def _can_equip_in_slot(u: "UserState", it: ItemState, slot: str, owner_id: int) -> Tuple[bool, str]:
-    """Проверяет: подходит ли предмет для слота и класса + ограничения со щитом и «рыцарь+алебарда»."""
-    if not it or not it.alive:
-        return False, "Сломанный или пустой предмет"
-
+    # 2) проверка класса
     pclass = get_player_class(owner_id)
-    if not is_item_allowed_for_class(pclass, it.name):
-        return False, "Этот предмет не подходит твоему классу"
+    if pclass and not is_item_allowed_for_class(pclass, name):
+        return False, f"{name} недоступен для класса {pclass}"
 
-    # Соответствие слоту
-    item_slot = slot_for_item(it.name)
-    if item_slot == SLOT_RING:
-        if slot not in (SLOT_RING1, SLOT_RING2):
-            return False, "Кольцо можно надеть только в слот кольца"
-    else:
-        if item_slot != slot:
-            return False, "Этот предмет не подходит этому слоту"
-
-    # Комбо-ограничения
-    if slot == SLOT_WEAPON:
-        cur_gear = u.equipment.get(SLOT_GEAR)
-        if pclass == CLASS_KNIGHT and _is_halberd(it.name):
-            if cur_gear is not None:
-                return False, "Рыцарь с алебардой не может носить снаряжение"
-        if cur_gear and cur_gear.name in SHIELD_NAMES and not _shield_combo_allowed(pclass, it.name):
-            return False, "Нельзя носить это оружие вместе со щитом"
-
-    if slot == SLOT_GEAR:
-        cur_weapon = u.equipment.get(SLOT_WEAPON)
-        if pclass == CLASS_KNIGHT and cur_weapon and _is_halberd(cur_weapon.name):
-            return False, "Рыцарь с алебардой не может носить снаряжение"
-        if it.name in SHIELD_NAMES:
-            if cur_weapon and not _shield_combo_allowed(pclass, cur_weapon.name):
-                return False, "Нельзя носить щит с этим оружием"
+    # 3) базовые правила рук
+    ok, msg = can_equip_in_slot(u, item, slot if slot else resolve_target_slot_for_item(item))
+    if not ok:
+        return False, msg
 
     return True, ""
 
-
-def _candidate_items_for_slot(u: "UserState", slot: str, owner_id: int) -> Tuple[List[Tuple[int, ItemState]], Optional[ItemState]]:
-    """
-    Возвращает:
-      - список из инвентаря: [(inv_index, item), ...] подходящих предметов
-      - предмет из руки (u.item), если он подходит (или None)
-    """
-    inv_candidates: List[Tuple[int, ItemState]] = []
-    for idx, it in enumerate(u.inventory):
-        ok, _ = _can_equip_in_slot(u, it, slot, owner_id)
-        if ok:
-            inv_candidates.append((idx, it))
-
-    hand_ok: Optional[ItemState] = None
-    if u.item:
-        ok, _ = _can_equip_in_slot(u, u.item, slot, owner_id)
-        if ok:
-            hand_ok = u.item
-
-    return inv_candidates, hand_ok
-
+# --- надеть из инвентаря в слот ---------------------------------------------
 
 def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_id: int) -> tuple[bool, str]:
     if not (0 <= inv_idx < len(u.inventory)):
         return False, "Нет такого слота инвентаря"
 
     new_item = u.inventory[inv_idx]
-
-    # Проверка соответствия слоту/классу/комбо-ограничений
     ok, reason = _can_equip_in_slot(u, new_item, slot, owner_id)
     if not ok:
         return False, reason
 
+    # базовые (двуруч/щит)
+    ok, msg = can_equip_in_slot(u, new_item, slot)
+    if not ok:
+        return False, msg
 
     old = u.equipment.get(slot)
     # если в слоте уже что-то есть — нужно место под старый предмет
@@ -3732,38 +3794,27 @@ def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_
     return True, f"Надето: {item_label(new_item)}"
 
 
-# ---- снять экипировку в инвентарь ----
+# --- снять экипировку в инвентарь -------------------------------------------
+
 def unequip_to_inventory(u: "UserState", slot: str) -> tuple[bool, str]:
-    """
-    Снимает предмет из слота экипировки в инвентарь.
-    Возвращает (ok, msg).
-    """
     if not slot:
         return False, "Не указан слот"
-
-    # проверим, что слот существует в структуре экипировки
     try:
         current = u.equipment.get(slot)
     except Exception:
         return False, "Неизвестный слот"
-
     if current is None:
         return False, "Слот пуст"
-
-    # достаточно ли места в инвентаре
     if len(u.inventory) >= u.inv_capacity:
         return False, "Инвентарь полон"
 
-    # перенос
     u.equipment[slot] = None
     u.inventory.append(current)
-
     return True, f"Снято: {item_label(current)} (в инвентарь)"
 
-
+# --- надеть из руки в слот ---------------------------------------------------
 
 def equip_from_hand_to_slot(u: "UserState", slot: str, owner_id: int) -> Tuple[bool, str]:
-    """Надеть предмет из руки в указанный слот (обмен с текущим в слоте)."""
     if u.item is None:
         return False, "В руках нет предмета"
     if not u.item.alive:
@@ -3774,30 +3825,46 @@ def equip_from_hand_to_slot(u: "UserState", slot: str, owner_id: int) -> Tuple[b
     if not ok:
         return False, reason
 
+    ok, msg = can_equip_in_slot(u, it, slot)
+    if not ok:
+        return False, msg
+
     cur = u.equipment.get(slot)
     u.equipment[slot] = it
     u.item = cur  # обмен: то, что было в слоте, уходит «в руки»
+
     if cur:
         return True, f"Переодето: {item_label(it)} ⇄ {item_label(cur)}"
     else:
         return True, f"Надето: {item_label(it)}"
 
-def set_announce_route(src_chat_id: int, dst_chat_id: int, dst_topic_id: int = 0) -> None:
-    con = sqlite3.connect(DB_PATH)
-    try:
-        cur = con.cursor()
-        cur.execute("""
-            INSERT INTO announce_routes (src_chat_id, dst_chat_id, dst_topic_id)
-            VALUES (?, ?, ?)
-            ON CONFLICT(src_chat_id) DO UPDATE SET
-                dst_chat_id=excluded.dst_chat_id,
-                dst_topic_id=excluded.dst_topic_id
-        """, (int(src_chat_id), int(dst_chat_id), int(dst_topic_id or 0)))
-        con.commit()
-    finally:
-        con.close()
+
+# --- подбор кандидатов для слота (единый вариант) ----------------------------
+
+def _candidate_items_for_slot(u: "UserState", slot: str, owner_id: int) -> tuple[list[tuple[int, "ItemState"]], "ItemState | None"]:
+    """
+    Возвращает:
+      - список из инвентаря: [(inv_index, item), ...] подходящих предметов
+      - предмет из руки (u.item), если он подходит (или None)
+    Фильтрация через _can_equip_in_slot() учитывает и класс, и тип слота, и двуруч/щит.
+    """
+    inv_candidates: list[tuple[int, ItemState]] = []
+    for idx, it in enumerate(u.inventory):
+        ok, _ = _can_equip_in_slot(u, it, slot, owner_id)
+        if ok:
+            inv_candidates.append((idx, it))
+
+    hand_ok: ItemState | None = None
+    if u.item:
+        ok, _ = _can_equip_in_slot(u, u.item, slot, owner_id)
+        if ok:
+            hand_ok = u.item
+
+    return inv_candidates, hand_ok
 
 
+
+# --- summary с линиями статов -------------------------------------------------
 
 def _equipment_summary(u: "UserState", viewer_id: int | None = None) -> str:
     lines = []
@@ -3806,8 +3873,7 @@ def _equipment_summary(u: "UserState", viewer_id: int | None = None) -> str:
         label = SLOT_LABELS.get(slot, slot)
         if it:
             li = [f"{label}: {item_label(it)}"]
-            # вот здесь — статы только для привилегированного
-            li += item_stats_lines(it, viewer_id=viewer_id)
+            li += item_stats_lines(it, viewer_id=viewer_id)  # статы (если доступны)
             lines.append("\n".join(li))
         else:
             lines.append(f"{label}: —")
@@ -4612,7 +4678,7 @@ async def cmd_grant_help(m: Message):
             chunk.append(line)
             total += len(line) + 1
         if chunk:
-            await m.reply("\n".join(chunk))
+            await m.reply("\n".join(chunk), parse_mode=ParseMode.HTML)
 
     except Exception as e:
         try:
@@ -5943,6 +6009,23 @@ async def on_craft_item(cq: CallbackQuery):
 
     await cq.answer("Создано!", show_alert=False)
 
+# ---- helper (рядом с callbacks) ----
+def _can_recreate_template(name: str) -> bool:
+    """
+    Разрешаем кнопку «Создать такой же» только для:
+      - любых крафтабельных не-колец
+      - БАЗОВЫХ колец (первый грейд) из BASIC_RINGS
+    Любые «прокачанные» кольца (выше первого грейда) — запрет.
+    """
+    try:
+        if not name:
+            return False
+        if _is_ring(name):
+            return name in BASIC_RINGS  # только базовые кольца
+        return is_item_creatable(name)
+    except Exception:
+        return False
+
 @router.callback_query(F.data.startswith("u:"))
 async def callbacks(cq: CallbackQuery):
     item_name = None
@@ -5974,7 +6057,7 @@ async def callbacks(cq: CallbackQuery):
         await safe_answer(cq, "Слишком часто, подожди мгновение…")
         return
 
-    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew", "getnewtmpl", "gear", "gear:open", "gear:noop", "gear:choose", "gear:unequip", "gear:use", "dummy")
+    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew", "getnewtmpl", "gear", "dummy")
     if u.busy and action not in SAFE_WHEN_BUSY:
         await safe_answer(cq, "Подождите, идёт обработка…")
         return
@@ -6624,9 +6707,9 @@ async def callbacks(cq: CallbackQuery):
                 return
             # показываем подтверждение в ЭТОМ ЖЕ сообщении
             text = (
-    f"Удалить текущий предмет: {item_label(u.item)}?\n\n"
-    f"{panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)}"
-)
+                f"Удалить текущий предмет: {item_label(u.item)}?\n\n"
+                f"{panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id)}"
+            )
             await schedule_edit(
                 cq.message,
                 text=text,
@@ -6650,8 +6733,9 @@ async def callbacks(cq: CallbackQuery):
             await safe_answer(cq, f"Удалено: {item_label(removed)}")
             return
 
+    # ====== ИНВЕНТАРЬ (было вложено внутрь 'item', теперь на верхнем уровне) ======
     if action == "inv":
-        inv_action = mode  # stash | open | take | drop | equip
+        inv_action = mode  # 'stash' | 'open' | 'take' | 'dropask' | 'drop' | 'equip'
 
         if inv_action == "stash":
             if u.item is None:
@@ -6671,13 +6755,15 @@ async def callbacks(cq: CallbackQuery):
 
                 # переносим предмет в инвентарь
                 u.inventory.append(u.item)
-                u.last_item_template = prev_name
                 u.item = None
+
+                # шаблон «создать такой же» только если разрешено
+                u.last_item_template = prev_name if _can_recreate_template(prev_name) else None
                 save_user_state(chat_id, owner_id)
 
-                # Кнопку "Создать такой же" показываем только если предмет вообще можно создавать
+                # Кнопку "Создать такой же" рисуем только при допустимом шаблоне
                 create_same_row: list[list[InlineKeyboardButton]] = []
-                if prev_name and is_item_creatable(prev_name):
+                if _can_recreate_template(prev_name):
                     base_text = (
                         f"Создать такой же: {prev_name}"
                         if _is_ring(prev_name)
@@ -6741,10 +6827,13 @@ async def callbacks(cq: CallbackQuery):
             try:
                 await safe_answer(cq, "Обрабатываю…")
                 await set_busy_ui(cq.message, owner_id, name, u)
+
                 taken = u.inventory.pop(idx)
                 u.item = taken
-                u.last_item_template = taken.name
+                # шаблон только если разрешено (не даём «скрафченные» кольца)
+                u.last_item_template = taken.name if _can_recreate_template(taken.name) else None
                 save_user_state(chat_id, owner_id)
+
                 await schedule_edit(
                     cq.message,
                     text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
@@ -6861,6 +6950,42 @@ async def callbacks(cq: CallbackQuery):
             finally:
                 u.busy = False
             return
+
+    # ====== Кнопка «создать такой же» по сохранённому шаблону ======
+    if action == "getnewtmpl":
+        base = getattr(u, "last_item_template", None)
+        base_name = base if isinstance(base, str) else (getattr(base, "name", None) if base else None)
+
+        if not base_name:
+            await safe_answer(cq, "Шаблон отсутствует", show_alert=True)
+            return
+
+        # КРИТИЧЕСКИЙ ГАРД: разрешаем только _can_recreate_template(base_name)
+        if not _can_recreate_template(base_name):
+            # чистим запрещённый шаблон, чтобы кнопка больше не появлялась
+            u.last_item_template = None
+            save_user_state(chat_id, owner_id)
+            await schedule_edit(
+                cq.message,
+                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
+                reply_markup=kb_create_menu(owner_id),  # без активного предмета → меню выбора
+            )
+            await safe_answer(cq, "Этот предмет нельзя создать заново.", show_alert=True)
+            return
+
+        # ок, крафтим по шаблону (базовый предмет или базовое кольцо)
+        lvl = initial_level_for(base_name)
+        u.item = ItemState(name=base_name, level=lvl, alive=True)
+        u.stats.attempts += 1
+        save_user_state(chat_id, owner_id)
+
+        await schedule_edit(
+            cq.message,
+            text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
+            reply_markup=kb_main(owner_id, u),
+        )
+        await safe_answer(cq, f"Выдано: {base_name}{'' if _is_ring(base_name) else f' +{lvl}'}")
+        return
 
     if action == "chest":
         chest_sub = (mode or "")  # "open"
@@ -7048,32 +7173,38 @@ async def callbacks(cq: CallbackQuery):
 
 
     if action == "getnewtmpl":
-        if not u.last_item_template:
-            await safe_answer(cq, "Нет шаблона предмета", show_alert=True)
+        base = getattr(u, "last_item_template", None)
+        base_name = base if isinstance(base, str) else (getattr(base, "name", None) if base else None)
+
+        if not base_name:
+            await safe_answer(cq, "Шаблон отсутствует", show_alert=True)
             return
 
-        base_name = u.last_item_template
-
-        # 🚫 Предмет сейчас нельзя создавать — выходим
+        # КРИТИЧЕСКИЙ ГАРД: создавать заново можно только крафтабельное
         if not is_item_creatable(base_name):
-            await safe_answer(cq, "Этот предмет сейчас нельзя создать.", show_alert=True)
-            return
-
-        u.busy = True
-        try:
-            await safe_answer(cq, "Выдаю новый…")
-            base_lvl = initial_level_for(base_name)
-            u.item = ItemState(name=base_name, level=base_lvl, alive=True)
-            u.stats.attempts += 1
+            # очищаем битый шаблон, чтобы кнопка больше не появлялась
+            u.last_item_template = None
             save_user_state(chat_id, owner_id)
             await schedule_edit(
                 cq.message,
                 text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
-                reply_markup=kb_main(owner_id, u),
+                reply_markup=kb_create_menu(owner_id),  # без активного предмета → меню выбора
             )
-            await safe_answer(cq, f"Получен: {item_label(u.item)}")
-        finally:
-            u.busy = False
+            await safe_answer(cq, "Этот предмет нельзя создать заново.", show_alert=True)
+            return
+
+        # ок, крафтим по шаблону
+        lvl = initial_level_for(base_name)
+        u.item = ItemState(name=base_name, level=lvl, alive=True)
+        u.stats.attempts += 1
+        save_user_state(chat_id, owner_id)
+
+        await schedule_edit(
+            cq.message,
+            text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
+            reply_markup=kb_main(owner_id, u),
+        )
+        await safe_answer(cq, f"Выдано: {base_name}{'' if _is_ring(base_name) else f' +{lvl}'}")
         return
 
     if action == "up":
@@ -7237,20 +7368,25 @@ async def callbacks(cq: CallbackQuery):
                         reply_markup=kb_main(owner_id, u),
                     )
                 else:
-                    if unique_broken:
-                        # сразу основная панель (у игрока пустые руки)
-                        await schedule_edit(
-                            cq.message,
-                            text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
-                            reply_markup=kb_create_menu(owner_id),
-                        )
-                    else:
-                        # обычные предметы — экран «сломано»
-                        await schedule_edit(
-                            cq.message,
-                            text=final_text,
-                            reply_markup=kb_broken(owner_id, u),
-                        )
+                    # ❌ ПОЛОМКА: больше не показываем «экран поломки».
+                    # Всегда уходим на основную панель с нужными кнопками.
+                    # Сохраняем шаблон для «Получить такой же», только если предмет разрешён к созданию.
+                    try:
+                        if is_item_creatable(cur_name) and not is_unique_item(cur_name):
+                            u.last_item_template = cur_name
+                    except Exception:
+                        # если проверка что-то бросила — не мешаем пользователю
+                        pass
+
+                    # Убираем сломанный предмет из рук, чтобы главное меню отрендерилось корректно
+                    u.item = None
+                    save_user_state(chat_id, owner_id)
+
+                    await schedule_edit(
+                        cq.message,
+                        text=final_text,
+                        reply_markup=kb_main(owner_id, u),  # ← сразу основная панель
+                    )
             finally:
                 u.busy = False
         return
