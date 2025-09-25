@@ -10,11 +10,10 @@ import random
 import time
 from dataclasses import dataclass, field
 try:
-    from typing import Literal, Optional, List, Tuple, Dict
+    from typing import Literal, Optional, List, Tuple, Dict, Set
 except ImportError:  # на старых версиях Python
     from typing_extensions import Literal
-    from typing import Optional, List, Tuple, Dict
-from typing import Dict, Optional, Set, Tuple, List
+    from typing import Optional, List, Tuple, Dict, Set
 import sqlite3
 import json
 from pathlib import Path
@@ -23,12 +22,24 @@ import json as _json
 import re
 
 # --- .env загрузка ---
-from dotenv import load_dotenv  # <-- ВНЕ функции, чтобы было доступно ниже
+try:
+    from dotenv import load_dotenv  # может отсутствовать в окружении
+except Exception:
+    load_dotenv = None  # fallback ниже
 
 def _load_env():
+    """
+    Пытается загрузить .env. Если python-dotenv не установлен — читаем файл вручную.
+    """
     try:
-        load_dotenv()  # читает ./.env если есть
+        if load_dotenv is not None:
+            load_dotenv()  # читает ./.env если есть
+            return
     except Exception:
+        pass
+
+    # Ручной fallback
+    try:
         if os.path.exists(".env"):
             with open(".env", "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
@@ -37,6 +48,9 @@ def _load_env():
                         continue
                     k, v = line.split("=", 1)
                     os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    except Exception:
+        # не критично, просто пропускаем
+        pass
 
 _load_env()
 
@@ -49,11 +63,17 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from aiogram.types.error_event import ErrorEvent
 from aiogram.types import BotCommandScopeChatMember, BotCommandScopeChat
+from aiogram import Router
+from aiogram.filters import CommandStart
+from aiogram.enums import ParseMode, ChatType
+
 
 # ---------- логи ----------
 import logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("r2-sharpen-bot")
+
+_STATE_CACHE: Dict[Tuple[int, int], "UserState"] = {}
 
 # ---------- персистентное хранилище ----------
 DB_PATH = "/opt/origasim-data/state.sqlite3"   # фиксируем путь на постоянку
@@ -137,6 +157,9 @@ def init_db():
                 chance    INTEGER NOT NULL
             )
         """)
+
+        # Индексы истории создаём внутри _init_state_history после создания таблицы
+
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_to9  ON upgrades(item_name, to_lvl)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_user ON upgrades(user_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_upgrades_chat_user_ts ON upgrades(chat_id, user_id, ts)")
@@ -320,16 +343,20 @@ def _init_state_history():
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS state_history (
-                user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                ts      INTEGER NOT NULL,
-                data    TEXT    NOT NULL
-            )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_state_hist_main ON state_history(user_id, chat_id, ts)")
-        con.commit()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS state_history(
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            ts      INTEGER NOT NULL,
+            source  TEXT,
+            data    TEXT,
+            PRIMARY KEY (user_id, chat_id, ts)
+        )
+    """)
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_state_hist_main
+        ON state_history(user_id, chat_id, ts)
+    """)        con.commit()
     finally:
         con.close()
 
@@ -359,8 +386,10 @@ def _is_privileged(user_id: int) -> bool:
     return (user_id in ADMIN_IDS) or (user_id in TESTER_IDS)
 
 
-HUB_CHAT_ID  = int(os.getenv("HUB_CHAT_ID", "0"))        # -100xxxxxxxxxx
-HUB_TOPIC_ID = int(os.getenv("HUB_TOPIC_ID", "0"))        # message_thread_id или 0
+HUB_CHAT_ID  = int(os.getenv("HUB_CHAT_ID", "0") or 0)        # -100xxxxxxxxxx
+HUB_TOPIC_ID = int(os.getenv("HUB_TOPIC_ID", "0") or 0)       # message_thread_id или 0
+ADMIN_LOG_CHAT_ID = int(os.getenv("ADMIN_LOG_CHAT_ID", "0") or 0)
+
 
 
 # Глобальная ссылка на Bot (заполните позже при инициализации)
@@ -1276,7 +1305,6 @@ def _collect_unique_item_names() -> set[str]:
 
 
 # ---------- УВЕДОМЛЕНИЯ: уникальные предметы (с любого уровня) ----------
-...
 UNIQUE_ITEMS_NOTIFY: set[str] = _collect_unique_item_names()
 
 def is_unique_item(name: str) -> bool:
@@ -1293,8 +1321,8 @@ def iter_equipped_items(u: "UserState"):
     if not u or not getattr(u, "equipment", None):
         return
     eq = u.equipment
-    for key in ("weapon", "shield", "bracelet", "armor", "helmet", "mask",
-                "gloves", "boots", "cloak", "ring1", "ring2"):
+    for key in (SLOT_WEAPON, SLOT_GEAR, SLOT_ARMOR, SLOT_HELMET, SLOT_MASK,
+            SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK, SLOT_RING1, SLOT_RING2):
         it = eq.get(key)
         if it and getattr(it, "alive", True):
             yield it
@@ -1485,12 +1513,11 @@ KNIGHT_NO_SHIELD_WEAPONS = {HALBERD, DAMASCUS_HALBERD}
 RANGER_NO_SHIELD_WEAPONS = {ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW, GNOME_GUN}
 SUMMONER_NO_SHIELD_WEAPONS = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB}
 
-# общий пул «явно двуручного/несовместимого со щитом» оружия
 TWO_HANDED_OR_SHIELD_FORBIDDEN = {
-    HALBERD, DAMASCUS_HALBERD,            # алебарды
-    ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW,   # луки
-    GNOME_GUN,                            # ружьё
-    ORB_SUMMONER, ORB_ZEPHYROS,           # орбы
+    HALBERD, DAMASCUS_HALBERD,
+    ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW,
+    GNOME_GUN,
+    ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB,
 }
 
 # --- классы игроков (должны быть объявлены до CLASS_ALLOWED) ---
@@ -1598,38 +1625,16 @@ CLASS_ALLOWED[CLASS_RANGER]  |= {COMPOSITE_BOW, IFRIT_ARMOR_L}
 CLASS_ALLOWED[CLASS_SUMMONER]|= {WATER_ORB, IFRIT_ARMOR_L}
 
 
-def _shield_combo_allowed(pclass: Optional[str], weapon_name: str) -> bool:
-    """
-    Возвращает, можно ли носить ЩИТ (или другой shield-тип gear) с данным оружием.
-    Правила:
-      - ЯВНЫЙ запрет только через тег 'shield_forbidden' или через предопределённые наборы
-        (алебарды, луки, ружьё, орбы).
-      - Тег 'two_handed' САМ ПО СЕБЕ ничего не запрещает (информационный).
-      - Класс-специфика остаётся.
-    """
-    if not weapon_name:
-        return True
+# --- щит + оружие: правила совместимости ---
+ORB_NAMES = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB}
 
-    # 1) теги из реестра
-    it = ITEMS.get(weapon_name)
-    if it:
-        # РЕАЛЬНЫЙ запрет только явным тегом 'shield_forbidden'
-        if "shield_forbidden" in it.tags:
-            return False
-        # 'two_handed' теперь не запрещает щит автоматически
-
-    # 2) общий пул явно несовместимого со щитом оружия
-    if weapon_name in TWO_HANDED_OR_SHIELD_FORBIDDEN:
+def _shield_combo_allowed(pclass: str | None, weapon_name: str) -> bool:
+    # Запрещаем со всеми орбами
+    if weapon_name in ORB_NAMES:
         return False
-
-    # 3) класс-специфика
-    if pclass == CLASS_KNIGHT and weapon_name in KNIGHT_NO_SHIELD_WEAPONS:
+    # Двуруч занимает обе руки — запрещаем, кроме явных исключений
+    if is_two_handed(weapon_name) and weapon_name not in ALLOW_SHIELD_WITH_WEAPON:
         return False
-    if pclass == CLASS_RANGER and weapon_name in RANGER_NO_SHIELD_WEAPONS:
-        return False
-    if pclass == CLASS_SUMMONER and weapon_name in SUMMONER_NO_SHIELD_WEAPONS:
-        return False
-
     return True
 
 def _gear_combo_allowed(pclass: Optional[str], weapon_name: Optional[str], gear_name: str) -> bool:
@@ -1998,25 +2003,6 @@ GEAR_ITEMS = GEAR_SHIELDS | GEAR_BRACELETS
 
 # Крылья относятся к ПЛАЩАМ
 CLOAKS = {CLOAK_OF_PROTECTION, WINGS, SOUL_WINGS}
-
-
-def slot_display_name(slot: str) -> str:
-    mapping = {
-        "weapon": "Оружие",
-        "gear":   "Снаряжение",  # композитная строка
-        "armor":  "Доспех",
-        "helmet": "Шлем",
-        "mask":   "Шлем",
-        "gloves": "Перчатки",
-        "boots":  "Сапоги",
-        "cloak":  "Плащ",
-        "ring1":  "Кольцо 1",
-        "ring2":  "Кольцо 2",
-        # подслоты «gear» тоже отображаются как «Снаряжение», но наружу мы их не показываем
-        "shield": "Снаряжение",
-        "bracelet": "Снаряжение",
-    }
-    return mapping.get(slot, slot)
 
 def _equipment_summary(u: "UserState", viewer_id: int | None = None) -> str:
     """
@@ -2755,8 +2741,19 @@ def _give_reward(u: UserState, kind: str, name: str, val: int) -> str:
         u.stacks[name] = u.stacks.get(name, 0) + int(val)
         return _award_text(kind, name, val)
 
-def _item_to_dict(it: ItemState) -> dict:
-    return {"name": it.name, "level": it.level, "alive": it.alive, "iid": getattr(it, "iid", _new_iid())}
+# ---- helpers: safe (de)serialization ---------------------------------
+
+def _item_to_dict(it) -> dict | None:
+    if not it:
+        return None
+    # аккуратно достаём поля, даже если это не dataclass
+    return {
+        "name":  getattr(it, "name", None),
+        "level": int(getattr(it, "level", 0) or 0),
+        "alive": bool(getattr(it, "alive", True)),
+        # iid опционален
+        **({"iid": getattr(it, "iid")} if hasattr(it, "iid") and getattr(it, "iid") else {}),
+    }
 
 def _item_from_dict(d: dict) -> ItemState:
     iid = d.get("iid") or _new_iid()
@@ -2766,13 +2763,20 @@ def _item_from_dict(d: dict) -> ItemState:
                      iid=iid)
 
 def _user_to_dict(u: UserState) -> dict:
+    # ⚠️ Никогда не сохраняем слот 'wings'
+    equipment_dump = {}
+    for slot, it in u.equipment.items():
+        if slot == "wings":
+            continue
+        equipment_dump[slot] = (_item_to_dict(it) if it else None)
+
     return {
         "item": _item_to_dict(u.item) if u.item else None,
         "stats": {"attempts": u.stats.attempts, "success": u.stats.success, "broken": u.stats.broken},
         "inventory": [_item_to_dict(x) for x in u.inventory],
         "inv_capacity": u.inv_capacity,
         "stacks": u.stacks,
-        "equipment": {slot: (_item_to_dict(it) if it else None) for slot, it in u.equipment.items()},
+        "equipment": equipment_dump,
         "last_item_template": u.last_item_template,  # <-- НОВОЕ
     }
 
@@ -2787,17 +2791,59 @@ def get_item_by_iid(u: "UserState", iid: str) -> Optional["ItemState"]:
     return u.inventory[idx] if idx != -1 else None
 
 
+# ---- миграция wings->cloak (in-memory) --------------------------------
+
+def _migrate_wings_to_cloak(u: "UserState") -> None:
+    """
+    Переносит предмет из слота `wings` в `cloak` (или в инвентарь, если плащ занят),
+    а ключ 'wings' удаляет, чтобы он НИКОГДА не появлялся в панели.
+    Безопасно к ошибкам: любые исключения глотаются.
+    """
+    try:
+        eq = getattr(u, "equipment", None) or {}
+        if "wings" not in eq:
+            return
+
+        w = eq.get("wings")
+        # Сразу убираем ключ, чтобы не всплывал
+        eq.pop("wings", None)
+
+        if not w:
+            return  # мигрировать нечего
+
+        # если слот плаща пуст — переносим сюда
+        if eq.get("cloak") is None:
+            eq["cloak"] = w
+            return
+
+        # плащ занят — пробуем положить «крылья» в инвентарь
+        inv = getattr(u, "inventory", None) or []
+        cap = int(getattr(u, "inv_capacity", 25) or 25)
+        if len(inv) < cap:
+            inv.append(w)
+            setattr(u, "inventory", inv)
+            return
+
+        # крайний случай: нет места — игнорируем
+    except Exception:
+        pass
+
 def _user_from_dict(d: dict) -> UserState:
     it = d.get("item")
     stats = d.get("stats", {})
     inv = d.get("inventory", [])
     raw_eq = d.get("equipment") or {}
-    equipment = {s: None for s in ALL_SLOTS}
+    # ⚠️ Не создаём ключ 'wings' вообще
+    equipment = {s: None for s in ALL_SLOTS if s != "wings"}
     for slot, val in raw_eq.items():
+        if slot == "wings":
+            # миграция словаря при чтении: запишем это как плащ,
+            # если cloak пуст — иначе в инвентарь ниже (после создания UserState)
+            continue
         if slot in equipment and val:
             equipment[slot] = _item_from_dict(val)
 
-    return UserState(
+    u = UserState(
         item=_item_from_dict(it) if it else None,
         stats=ForgeStats(
             attempts=int(stats.get("attempts", 0)),
@@ -2811,6 +2857,22 @@ def _user_from_dict(d: dict) -> UserState:
         equipment=equipment,
         last_item_template=d.get("last_item_template")  # <-- НОВОЕ
     )
+
+    # если в исходном JSON у экипировки всё же была запись 'wings' — мигрируем в объекте
+    if isinstance(raw_eq, dict) and "wings" in raw_eq and raw_eq["wings"]:
+        try:
+            w = _item_from_dict(raw_eq["wings"])
+            if u.equipment.get("cloak") is None:
+                u.equipment["cloak"] = w
+            elif len(u.inventory) < u.inv_capacity:
+                u.inventory.append(w)
+            # иначе — опускаем
+        except Exception:
+            pass
+
+    # финальная защита: убираем 'wings', если откуда-то всплыло
+    _migrate_wings_to_cloak(u)
+    return u
 
 
 # ключ состояния — (chat_id, user_id)
@@ -2858,76 +2920,245 @@ async def setup_global_user_menu(bot: Bot):
         log.warning("set_my_commands (default) failed: %s", e)
 
 
-def load_user_state_at(chat_id: int, user_id: int, ts_or_none: int | None) -> "UserState":
-    if not ts_or_none:
-        return load_user_state(chat_id, user_id)
+# === FIX: break mutual recursion between load_user_state / load_user_state_at ===
 
+def load_user_state_at(chat_id: int, user_id: int, ts: int | None):
+    """
+    Загружает состояние на момент времени ts (или текущее, если ts=None).
+    Выполняет миграцию wings→cloak и автосейв при необходимости.
+    """
+    sc = _state_chat(chat_id)
+
+    if ts is None:
+        con = sqlite3.connect(DB_PATH)
+        try:
+            cur = con.cursor()
+            cur.execute("SELECT data FROM states WHERE chat_id=? AND user_id=?", (sc, user_id))
+            row = cur.fetchone()
+            if row:
+                u = _state_from_json(row[0], sc, user_id)
+            else:
+                # Fallback: старый ключ
+                cur.execute("SELECT data FROM states WHERE user_id=? LIMIT 1", (user_id,))
+                row2 = cur.fetchone()
+                if row2:
+                    u = _state_from_json(row2[0], sc, user_id)
+                    _save_user_state_raw(con, sc, user_id, u)
+                else:
+                    u = _default_user_state(sc, user_id)
+                    _save_user_state_raw(con, sc, user_id, u)
+            # миграция + сейв, если что-то поменяли
+            before = json.dumps(_user_state_to_dict(u), ensure_ascii=False, separators=(",", ":"))
+            _migrate_wings_to_cloak(u)
+            after = json.dumps(_user_state_to_dict(u), ensure_ascii=False, separators=(",", ":"))
+            if before != after:
+                _push_state_history_with_con(con, sc, user_id, u)
+                _save_user_state_raw(con, sc, user_id, u)
+        finally:
+            con.close()
+        _STATE_CACHE[(sc, user_id)] = u
+        return u
+
+    # историческое состояние
     con = sqlite3.connect(DB_PATH)
     try:
         cur = con.cursor()
         cur.execute("""
-            SELECT data
-            FROM state_history
-            WHERE chat_id=? AND user_id=? AND ts <= ?
-            ORDER BY ts DESC
-            LIMIT 1
-        """, (chat_id, user_id, int(ts_or_none)))
+            SELECT data FROM state_history
+            WHERE chat_id=? AND user_id=? AND ts<=?
+            ORDER BY ts DESC LIMIT 1
+        """, (sc, user_id, int(ts)))
         row = cur.fetchone()
-        if row and row[0]:
-            try:
-                data = json.loads(row[0])
-                return _user_from_dict(data)   # ← используем ваш десериализатор
-            except Exception:
-                pass
+        if row:
+            u = _state_from_json(row[0], sc, user_id)
+        else:
+            cur.execute("SELECT data FROM states WHERE chat_id=? AND user_id=?", (sc, user_id))
+            row = cur.fetchone()
+            if row:
+                u = _state_from_json(row[0], sc, user_id)
+            else:
+                u = _default_user_state(sc, user_id)
+                _save_user_state_raw(con, sc, user_id, u)
     finally:
         con.close()
+    # Исторические срезы НЕ мигрируем (это снапшоты прошлого)
+    return u
 
-    return load_user_state(chat_id, user_id)
+def load_user_state(chat_id: int, user_id: int) -> "UserState":
+    """
+    Единая точка входа: грузим актуальное состояние (через load_user_state_at(..., None)).
+    Внутри уже выполнится миграция wings→cloak и автосейв.
+    """
+    return load_user_state_at(chat_id, user_id, None)
 
 def save_user_state(chat_id: int, user_id: int):
-    key = (_state_chat(chat_id), user_id)
-    u = STATES.get(key)
+    """
+    Сохранение текущего состояния из кэша; если кэша нет — подгрузим из БД (с миграцией).
+    """
+    sc = _state_chat(chat_id)
+    u = _STATE_CACHE.get((sc, user_id))
     if u is None:
-        return
-    data = json.dumps(_user_to_dict(u), ensure_ascii=False, separators=(",", ":"))
+        u = load_user_state_at(chat_id, user_id, None)
+
     con = sqlite3.connect(DB_PATH)
     try:
-        cur = con.cursor()
-        real_chat = _state_chat(chat_id)
-        cur.execute(
-            "REPLACE INTO states (user_id, chat_id, data) VALUES (?, ?, ?)",
-            (user_id, real_chat, data)
+        _push_state_history_with_con(con, sc, user_id, u)
+        _save_user_state_raw(con, sc, user_id, u)
+    finally:
+        con.close()
+
+def _push_state_history_with_con(con, chat_id: int, user_id: int, u: "UserState"):
+    cur = con.cursor()
+    now = int(time.time())
+    data = json.dumps(_user_state_to_dict(u), ensure_ascii=False, separators=(",", ":"))
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS state_history(
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            ts      INTEGER NOT NULL,
+            data    TEXT    NOT NULL,
+            PRIMARY KEY (user_id, chat_id, ts)
         )
-        con.commit()
-    finally:
-        con.close()
-    # ← добавляем реально
-    _push_state_history(chat_id, user_id)
+    """)
+    cur.execute(
+        "INSERT OR REPLACE INTO state_history(user_id, chat_id, ts, data) VALUES(?,?,?,?)",
+        (user_id, chat_id, now, data),
+    )
+    cutoff = now - 24*3600
+    cur.execute(
+        "DELETE FROM state_history WHERE chat_id=? AND user_id=? AND ts<?",
+        (chat_id, user_id, cutoff)
+    )
+    con.commit()
 
-def _push_state_history(chat_id: int, user_id: int):
-    """Сохраняет копию текущего состояния в историю и чистит записи старше суток."""
-    con = sqlite3.connect(DB_PATH)
+def _state_from_json(blob: str, chat_id: int, user_id: int) -> "UserState":
+    d = json.loads(blob) if blob else {}
+
+    def _item(x):
+        if not x:
+            return None
+        if isinstance(x, dict):
+            try:
+                it = ItemState(**x)
+            except Exception:
+                it = ItemState(
+                    name=x.get("name"),
+                    level=int(x.get("level", 0)),
+                    alive=bool(x.get("alive", True)),
+                )
+            if "iid" in x:
+                try:
+                    setattr(it, "iid", x["iid"])
+                except Exception:
+                    pass
+            return it
+        return x
+
+    inv = [_item(xx) for xx in (d.get("inventory") or [])]
+    eq_raw = d.get("equipment") or {}
+    eq = {k: _item(v) for k, v in eq_raw.items()}
+
     try:
-        cur = con.cursor()
-        now = int(time.time())
-        # достаём актуальное из основной таблицы состояний
-        cur.execute("SELECT data FROM states WHERE chat_id=? AND user_id=?", (chat_id, user_id))
-        row = cur.fetchone()
-        if row and row[0]:
-            cur.execute(
-                "INSERT INTO state_history(user_id, chat_id, ts, data) VALUES(?,?,?,?)",
-                (user_id, chat_id, now, row[0]),
-            )
-        # чистим историю старше суток
-        cutoff = now - 24 * 3600
-        cur.execute("DELETE FROM state_history WHERE chat_id=? AND user_id=? AND ts<?", (chat_id, user_id, cutoff))
-        con.commit()
-    finally:
-        con.close()
+        u = UserState()
+    except TypeError:
+        class _U: pass
+        u = _U()
 
-# в конце save_user_state(chat_id, user_id) добавь:
-# _push_state_history(chat_id, user_id)
-# === /PATCH 4.2 ===============================================================
+    for name, value in [
+        ("item", _item(d.get("item"))),
+        ("inventory", inv),
+        ("equipment", eq),
+        ("stacks", dict(d.get("stacks") or {})),
+        ("inv_capacity", int(d.get("inv_capacity") or 40)),
+        ("busy", bool(d.get("busy") or False)),
+        ("last_item_template", d.get("last_item_template")),
+    ]:
+        try:
+            setattr(u, name, value)
+        except Exception:
+            pass
+
+    for name, value in [("chat_id", chat_id), ("user_id", user_id)]:
+        try:
+            setattr(u, name, value)
+        except Exception:
+            pass
+
+    stats = d.get("stats") or {}
+    if hasattr(u, "stats") and isinstance(stats, dict):
+        for k, v in stats.items():
+            try:
+                setattr(u.stats, k, v)
+            except Exception:
+                pass
+
+    return u
+
+def _user_state_to_dict(u: "UserState") -> dict:
+    def _dump_item(it):
+        if it is None:
+            return None
+        if hasattr(it, "__dict__"):
+            d = dict(it.__dict__)
+            return {k: v for k, v in d.items() if not k.startswith("_")}
+        return it
+
+    eq = {}
+    try:
+        for k, v in (getattr(u, "equipment", {}) or {}).items():
+            eq[k] = _dump_item(v)
+    except Exception:
+        pass
+
+    out = {
+        "item": _dump_item(getattr(u, "item", None)),
+        "inventory": [_dump_item(x) for x in (getattr(u, "inventory", []) or [])],
+        "equipment": eq,
+        "stacks": dict(getattr(u, "stacks", {}) or {}),
+        "inv_capacity": int(getattr(u, "inv_capacity", 40)),
+        "busy": bool(getattr(u, "busy", False)),
+        "last_item_template": getattr(u, "last_item_template", None),
+        "stats": getattr(getattr(u, "stats", None), "__dict__", {}) or {},
+    }
+    return out
+
+def _save_user_state_raw(con, chat_id: int, user_id: int, u: "UserState") -> None:
+    cur = con.cursor()
+    data = json.dumps(_user_state_to_dict(u), ensure_ascii=False, separators=(",", ":"))
+    cur.execute("""REPLACE INTO states(user_id, chat_id, data) VALUES (?, ?, ?)""",
+                (user_id, chat_id, data))
+    con.commit()
+
+
+
+def _default_user_state(chat_id: int, user_id: int) -> "UserState":
+    try:
+        # конструктор без параметров — ок для твоего датакласса
+        u = UserState()
+    except TypeError:
+        # если это не dataclass с дефолтами — создадим пустую оболочку
+        class _U: pass
+        u = _U()
+
+    # аккуратно расставляем поля, если они существуют
+    for name, value in [
+        ("item", None),
+        ("inventory", []),
+        ("equipment", {}),
+        ("stacks", {}),
+        ("inv_capacity", 40),
+        ("busy", False),
+        ("last_item_template", None),
+    ]:
+        try: setattr(u, name, value)
+        except Exception: pass
+
+    # эти два — только если такие атрибуты есть в модели
+    for name, value in [("chat_id", chat_id), ("user_id", user_id)]:
+        try: setattr(u, name, value)
+        except Exception: pass
+
+    return u
 
 
 # ---------- лог апгрейдов (только запись, без объявлений) ----------
@@ -3598,13 +3829,12 @@ def kb_main(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🗑 Удалить предмет", callback_data=f"u:{owner_id}:item:dropask"),
         ])
     else:
-       base = getattr(u, "last_item_template", None)
-       base_name = base if isinstance(base, str) else (getattr(base, "name", None) if base else None)
-       if base_name and is_item_creatable(base_name):
-           rows.append([
-               InlineKeyboardButton(text="✨ Получить такой же", callback_data=f"u:{owner_id}:getnewtmpl"),
-           ])
-
+        base = getattr(u, "last_item_template", None)
+        base_name = base if isinstance(base, str) else (getattr(base, "name", None) if base else None)
+        if base_name and is_item_creatable(base_name):
+            rows.append([
+                InlineKeyboardButton(text="✨ Получить такой же", callback_data=f"u:{owner_id}:getnewtmpl"),
+            ])
 
     rows.append([InlineKeyboardButton(text="Сменить предмет", callback_data=f"u:{owner_id}:choose")])
     rows.append([InlineKeyboardButton(
@@ -3728,8 +3958,6 @@ def kb_broken(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
 
 # наверху файла убедись, что есть:
 from typing import Optional
-
-# === PATCH 6: EQUIPMENT PANEL BUTTON (GEAR) ===================================
 
 def kb_equipment(owner_id: int, u: "UserState", viewer_id: int | None = None) -> InlineKeyboardMarkup:
     rows = [
@@ -3937,12 +4165,253 @@ ARMOR_ITEMS = {
 HELMET_ITEMS = {HELMET, MITHRIL_HELMET, DARK_MASK, VELKEN_MASK}
 GLOVES_ITEMS = {GLOVES, MITHRIL_GLOVES, STRENGTH_GLOVES, VELKEN_GLOVES, DARK_GLOVES}
 BOOTS_ITEMS  = {BOOTS, MITHRIL_BOOTS, VELKEN_BOOTS, DARK_BOOTS}
-WINGS_ITEMS  = {WINGS, SOUL_WINGS}
-CLOAK_ITEMS  = {CLOAK_OF_PROTECTION}
+# крыльев как отдельной группы больше нет
+CLOAK_ITEMS  = {CLOAK_OF_PROTECTION, WINGS, SOUL_WINGS}
 
-# --- item → slot helpers ------------------------------------------------------
+# --- слот для каждого предмета ---
+ITEM_TO_SLOT: dict[str, str] = {}
 
-# ... твои наборы WEAPON_ITEMS / OFFHAND_ITEMS / и прочие остаются как есть ...
+for n in WEAPON_ITEMS: ITEM_TO_SLOT[n] = "weapon"
+for n in OFFHAND_ITEMS: ITEM_TO_SLOT[n] = "offhand"
+for n in TSHIELD_ITEMS: ITEM_TO_SLOT[n] = "tshield"
+for n in ARMOR_ITEMS:   ITEM_TO_SLOT[n] = "armor"
+for n in HELMET_ITEMS:  ITEM_TO_SLOT[n] = "helmet"
+for n in GLOVES_ITEMS:  ITEM_TO_SLOT[n] = "gloves"
+for n in BOOTS_ITEMS:   ITEM_TO_SLOT[n] = "boots"
+for n in CLOAK_ITEMS:   ITEM_TO_SLOT[n] = "cloak"   # ← «крылья» здесь же, как плащи
+
+# Кольца больше не держим отдельным списком: регистрируем известные и делаем фолбэк по _is_ring()
+def _register_ring(name: str):
+    if name and _is_ring(name):
+        ITEM_TO_SLOT[name] = "ring"
+
+# 1) базовые кольца
+for r in (BASIC_RINGS if 'BASIC_RINGS' in globals() else []):
+    _register_ring(r)
+
+# 2) апгрейды колец (ключи и значения словаря RING_UPGRADES)
+if 'RING_UPGRADES' in globals():
+    for base, up in RING_UPGRADES.items():
+        _register_ring(base)
+        try:
+            next_name = up[0]  # (next_name, chance)
+            _register_ring(next_name)
+        except Exception:
+            pass
+
+# 3) любые «интересные» кольца из уведомлений/дропов
+for r in (NOTIFY_RINGS if 'NOTIFY_RINGS' in globals() else []):
+    _register_ring(r)
+
+# Универсальная функция слота с фолбэком для колец
+def item_slot(name: str) -> str | None:
+    if _is_ring(name):
+        return "ring"
+    return ITEM_TO_SLOT.get(name)
+
+
+def _normalize_slot_key(slot: str | None) -> str | None:
+    if not slot:
+        return None
+    # левая рука и щиты → единый слот «gear»
+    if slot in {"offhand", "shield", "tshield", "bracelet"}:
+        return "gear"
+    # любые «wings» теперь считаем плащом
+    if slot == "wings":
+        return "cloak"
+    return slot
+
+def _migrate_wings_to_cloak_inplace(u: "UserState") -> bool:
+    """
+    Переносит equipment.wings → equipment.cloak (или в инвентарь, если cloak занят),
+    удаляет ключ 'wings'. Возвращает True, если состояние изменилось.
+    """
+    changed = False
+    try:
+        if "wings" not in u.equipment:
+            return False
+
+        w = u.equipment.pop("wings", None)
+        changed = True  # ключ удалили
+        if not w:
+            return True
+
+        if u.equipment.get("cloak") is None:
+            u.equipment["cloak"] = w
+        elif len(u.inventory) < u.inv_capacity:
+            u.inventory.append(w)
+        else:
+            # нет места — ничего не кладём; ключ уже удалён
+            pass
+    except Exception:
+        # миграция не должна рушить выполнение
+        return changed
+    return changed
+
+def _migrate_all_states_wings_to_cloak_once() -> None:
+    """
+    Единоразово мигрирует ВСЕ сохранённые состояния в таблице states (+state_history, если есть):
+      - переносит data.equipment.wings → data.equipment.cloak (или в inventory)
+      - удаляет ключ data.equipment.wings
+    Фиксирует применение в таблице migrations.
+    """
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.cursor()
+        # таблица «какие миграции уже применены»
+        cur.execute("""CREATE TABLE IF NOT EXISTS migrations(
+            applied TEXT PRIMARY KEY,
+            ts INTEGER NOT NULL
+        )""")
+        con.commit()
+
+        MIGRATION_KEY = "2025-09-wings-to-cloak"
+
+        cur.execute("SELECT 1 FROM migrations WHERE applied=?", (MIGRATION_KEY,))
+        if cur.fetchone():
+            return  # уже применяли — выходим
+
+        # гарантируем наличие основной таблицы состояний
+        cur.execute("""CREATE TABLE IF NOT EXISTS states(
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            data    TEXT    NOT NULL,
+            PRIMARY KEY (user_id, chat_id)
+        )""")
+        con.commit()
+
+        # читаем все состояния
+        cur.execute("SELECT user_id, chat_id, data FROM states")
+        rows = cur.fetchall()
+
+        def _migrate_dict(d: dict, inv_capacity: int) -> tuple[dict, bool]:
+            changed = False
+            equipment = d.get("equipment")
+            if not isinstance(equipment, dict):
+                return d, False
+
+            if "wings" not in equipment:
+                return d, False
+
+            wings = equipment.pop("wings", None)
+            changed = True  # как минимум удалили ключ
+
+            if wings:
+                # если плащ пуст — кладём туда
+                if equipment.get("cloak") is None:
+                    equipment["cloak"] = wings
+                else:
+                    # иначе — в инвентарь (если есть место)
+                    inv = d.get("inventory")
+                    if not isinstance(inv, list):
+                        inv = []
+                        d["inventory"] = inv
+                    if inv_capacity is None:
+                        inv_capacity = d.get("inv_capacity", 25)
+                    if len(inv) < inv_capacity:
+                        inv.append(wings)
+                    # иначе — опускаем (нет места)
+
+            return d, changed
+
+        # изменяем все строки
+        updated = 0
+        for uid, cid, raw in rows:
+            try:
+                d = json.loads(raw)
+            except Exception:
+                continue
+            inv_cap = d.get("inv_capacity", 25)
+            d2, changed = _migrate_dict(d, inv_cap)
+            if not changed:
+                continue
+            new_raw = json.dumps(d2, ensure_ascii=False, separators=(",", ":"))
+            cur.execute("UPDATE states SET data=? WHERE user_id=? AND chat_id=?", (new_raw, uid, cid))
+            updated += 1
+
+        # необязательная миграция истории (best-effort, может быть тяжёлой — оставил компактной)
+        try:
+            cur.execute("""SELECT name FROM sqlite_master WHERE type='table' AND name='state_history'""")
+            if cur.fetchone():
+                cur.execute("SELECT user_id, chat_id, ts, data FROM state_history")
+                hist = cur.fetchall()
+                to_update = []
+                for uid, cid, ts, raw in hist:
+                    try:
+                        d = json.loads(raw)
+                    except Exception:
+                        continue
+                    inv_cap = d.get("inv_capacity", 25)
+                    d2, changed = _migrate_dict(d, inv_cap)
+                    if changed:
+                        new_raw = json.dumps(d2, ensure_ascii=False, separators=(",", ":"))
+                        to_update.append((new_raw, uid, cid, ts))
+                if to_update:
+                    cur.executemany(
+                        "UPDATE state_history SET data=? WHERE user_id=? AND chat_id=? AND ts=?",
+                        to_update
+                    )
+        except Exception:
+            # не критично, если историю не удалось обработать
+            pass
+
+        # фиксируем миграцию
+        cur.execute("INSERT OR REPLACE INTO migrations(applied, ts) VALUES(?, ?)",
+                    (MIGRATION_KEY, int(time.time())))
+        con.commit()
+        try:
+            log.info("migration '%s': updated %d state rows", MIGRATION_KEY, updated)
+        except Exception:
+            pass
+    finally:
+        con.close()
+
+def _equipment_summary(u: "UserState", viewer_id: int | None = None) -> str:
+    """
+    Порядок:
+      1) Оружие
+      2) Снаряжение (щит/браслет) — «gear»
+      3) Доспех
+      4) Шлем
+      5) Перчатки
+      6) Сапоги
+      7) Плащ (сюда же Крылья души / Крылья жизни)
+      8) Кольца (ring1, ring2)
+
+    Слот 'wings' намеренно скрыт.
+    """
+    # гарантия наличия слотов колец
+    if "ring1" not in u.equipment:
+        u.equipment["ring1"] = u.equipment.get("ring1", None)
+    if "ring2" not in u.equipment:
+        u.equipment["ring2"] = u.equipment.get("ring2", None)
+
+    preferred_order = [
+        "weapon", "gear",
+        "armor", "helmet", "gloves", "boots", "cloak",
+        "ring1", "ring2",
+    ]
+
+    order = [s for s in preferred_order if s in u.equipment]
+    HIDE_SLOTS = {"wings"}  # ← полностью скрываем
+    for s in u.equipment.keys():
+        if s not in order and s not in HIDE_SLOTS:
+            order.append(s)
+
+    def show(slot: str) -> str:
+        it = u.equipment.get(slot)
+        return item_label(it) if it else "—"
+
+    lines: list[str] = []
+    for slot in order:
+        try:
+            title = slot_display_name(slot) if "slot_display_name" in globals() else slot
+        except Exception:
+            title = slot
+        lines.append(f"{title}: {show(slot)}")
+    return "\n".join(lines)
+# ==== /WINGS → CLOAK ==========================================================
+
 
 # БАЗА колец (понадобится для явной мапы; расширяется функцией _is_ring)
 RING_ITEMS = {RING_STR, RING_AGI, RING_INT, RING_COPPER}
@@ -3951,26 +4420,9 @@ RING_ITEMS = {RING_STR, RING_AGI, RING_INT, RING_COPPER}
 RING_SLOT_ALIASES = {
     "ring", "ring1", "ring2", "ring_left", "ring_right", "ring_l", "ring_r"
 }
-def is_ring_slot(slot: str | None) -> bool:
-    if not slot:
-        return False
-    return slot in RING_SLOT_ALIASES or slot.startswith("ring")
 
 def is_weapon_name(name: str) -> bool:
     return name in WEAPON_ITEMS
-
-# Явная мапа «предмет → тип слота»
-ITEM_TO_SLOT: dict[str, str] = {}
-for n in WEAPON_ITEMS: ITEM_TO_SLOT[n] = "weapon"
-for n in OFFHAND_ITEMS: ITEM_TO_SLOT[n] = "offhand"
-for n in TSHIELD_ITEMS: ITEM_TO_SLOT[n] = "tshield"
-for n in ARMOR_ITEMS:   ITEM_TO_SLOT[n] = "armor"
-for n in HELMET_ITEMS:  ITEM_TO_SLOT[n] = "helmet"
-for n in GLOVES_ITEMS:  ITEM_TO_SLOT[n] = "gloves"
-for n in BOOTS_ITEMS:   ITEM_TO_SLOT[n] = "boots"
-for n in WINGS_ITEMS:   ITEM_TO_SLOT[n] = "wings"
-for n in CLOAK_ITEMS:   ITEM_TO_SLOT[n] = "cloak"
-for n in RING_ITEMS:    ITEM_TO_SLOT[n] = "ring"   # базовые кольца → тип слота ring
 
 # ===== RINGS: helpers & slot resolution =====
 
@@ -3984,13 +4436,6 @@ def _first_free_ring_slot(u: "UserState") -> str | None:
     if u.equipment.get("ring2") is None:
         return "ring2"
     return None
-def _normalize_slot_key(slot: str | None) -> str | None:
-    if not slot:
-        return None
-    # все «левые руки» сводим к единому слоту экипировки
-    if slot in {"offhand", "shield", "tshield", "bracelet", "wings"}:
-        return "gear"
-    return slot
 
 def resolve_target_slot_for_item(u: "UserState", item: "ItemState | str") -> str | None:
     name = item.name if hasattr(item, "name") else str(item)
@@ -4020,37 +4465,15 @@ def is_two_handed(item_name: str) -> bool:
     return item_name in TWO_HANDED_WEAPONS
 
 def is_offhand_slot(slot: str | None) -> bool:
-    return slot in {"offhand", "shield", "tshield"}
-
-def can_equip_in_slot(u: "UserState", item: "ItemState", slot: str | None) -> tuple[bool, str]:
-    # offhand при «жёстком» двуруче в мейн-руке
-    if is_offhand_slot(slot):
-        main = u.equipment.get("weapon")
-        if main and is_two_handed(main.name) and (main.name not in ALLOW_SHIELD_WITH_WEAPON):
-            return False, "Двуруч занимает обе руки — снимите его, чтобы надеть щит."
-        return True, ""
-    # мейн-рука двуруч
-    if slot == "weapon" and is_two_handed(item.name):
-        if item.name in ALLOW_SHIELD_WITH_WEAPON:
-            return True, ""
-        off = u.equipment.get("offhand") or u.equipment.get("shield") or u.equipment.get("tshield")
-        if off is not None:
-            return False, "Сначала снимите предмет из левой руки/щита."
-        return True, ""
-    return True, ""
-
-# --- комплексная проверка под конкретный слот --------------------------------
+    return slot in {"offhand", "shield", "tshield", "gear"}  # 👈 добавили "gear"
 
 def _can_equip_in_slot(u: "UserState", item: "ItemState", slot: str, owner_id: int) -> tuple[bool, str]:
     name = item.name
 
-    # 1) соответствие типу слота
     if is_ring_slot(slot):
-        # Для слотов колец требуем, чтобы сам предмет был кольцом
         if not _is_ring(name):
             return False, "Это не кольцо"
     else:
-        # Определяем тип предмета
         slot_type = (
             ITEM_TO_SLOT.get(name)
             or ("ring"   if _is_ring(name)       else None)
@@ -4059,25 +4482,47 @@ def _can_equip_in_slot(u: "UserState", item: "ItemState", slot: str, owner_id: i
         if slot_type is None:
             return False, "Этот предмет нельзя надеть в этот слот"
 
-        # Совместимость типов:
-        if slot in {"offhand", "shield"} and slot_type == "offhand":
-            pass  # допускаем offhand в shield
+        # ✅ Разрешаем umbrella-слот «gear» для offhand/tshield
+        if slot == "gear" and slot_type in {"offhand", "tshield"}:
+            pass
+        elif slot in {"offhand", "shield"} and slot_type == "offhand":
+            pass
         elif slot == "tshield" and slot_type == "tshield":
             pass
         elif is_ring_slot(slot) and slot_type == "ring":
-            pass  # любой слот кольца подходит
+            pass
         elif slot_type != slot:
             return False, "Этот предмет не подходит выбранному слоту"
 
-    # 2) проверка класса
+    # класс
     pclass = get_player_class(owner_id)
     if pclass and not is_item_allowed_for_class(pclass, name):
         return False, f"{name} недоступен для класса {pclass}"
 
-    # 3) базовые правила рук
+    # базовые правила рук (двуруч/щит) — учитываем gear как offhand
     ok, msg = can_equip_in_slot(u, item, slot if slot else resolve_target_slot_for_item(u, item))
     if not ok:
         return False, msg
+
+    return True, ""
+
+def can_equip_in_slot(u: "UserState", item: "ItemState", slot: str | None) -> tuple[bool, str]:
+    # offhand (в т.ч. 'gear') при «жёстком» двуруче в мейн-руке
+    if is_offhand_slot(slot):
+        main = u.equipment.get("weapon")
+        if main and is_two_handed(main.name) and (main.name not in ALLOW_SHIELD_WITH_WEAPON):
+            return False, "Двуруч занимает обе руки — снимите его, чтобы надеть щит/снаряжение."
+        return True, ""
+
+    # мейн-рука двуруч
+    if slot == "weapon" and is_two_handed(item.name):
+        if item.name in ALLOW_SHIELD_WITH_WEAPON:
+            return True, ""
+        # смотрим любой из offhand-слотов (включая gear)
+        off = u.equipment.get("offhand") or u.equipment.get("shield") or u.equipment.get("tshield") or u.equipment.get("gear")
+        if off is not None:
+            return False, "Сначала снимите предмет из слота снаряжения/щита."
+        return True, ""
 
     return True, ""
 
@@ -4180,60 +4625,6 @@ def _candidate_items_for_slot(u: "UserState", slot: str, owner_id: int) -> tuple
             hand_ok = u.item
 
     return inv_candidates, hand_ok
-
-
-
-# --- summary с линиями статов -------------------------------------------------
-
-def _equipment_summary(u: "UserState", viewer_id: int | None = None) -> str:
-    """
-    Текстовое представление экипировки.
-    Порядок:
-      1) Оружие
-      2) Снаряжение (щит/браслет/крылья)
-      3) Доспех
-      4) Шлем
-      5) Перчатки
-      6) Сапоги
-      7) Плащ
-      8) Кольца (ring1, ring2)
-    """
-    # гарантия наличия слотов колец
-    if "ring1" not in u.equipment:
-        u.equipment["ring1"] = u.equipment.get("ring1", None)
-    if "ring2" not in u.equipment:
-        u.equipment["ring2"] = u.equipment.get("ring2", None)
-
-    # желаемый порядок отображения
-    preferred_order = [
-        "weapon", "gear",  # единый слот «снаряжение»
-        "armor", "helmet", "gloves", "boots", "cloak",
-        "ring1", "ring2",
-    ]
-
-
-    # итоговый порядок: только существующие в состоянии пользователя,
-    # затем любые прочие неизвестные (на всякий случай)
-    order = [s for s in preferred_order if s in u.equipment]
-    for s in u.equipment.keys():
-        if s not in order:
-            order.append(s)
-
-    def show(slot: str) -> str:
-        it = u.equipment.get(slot)
-        return item_label(it) if it else "—"
-
-    lines: list[str] = []
-    for slot in order:
-        try:
-            title = slot_display_name(slot) if "slot_display_name" in globals() else slot
-        except Exception:
-            title = slot
-        lines.append(f"{title}: {show(slot)}")
-
-    return "\n".join(lines)
-
-
 
 PICK_PAGE_SIZE = 6
 
@@ -6118,11 +6509,6 @@ async def trade_callbacks(cq: CallbackQuery):
         await safe_answer(cq, "Отменено")
         return
 
-    # блокировка хода
-    if is_user_locked_by_trade(cq.from_user.id) and cq.data.startswith("tr:"):
-        await safe_answer(cq, "Сейчас ход другого игрока в обмене.", show_alert=True)
-        return
-
     # --- выбор ---
     if cmd == "pick":
         sub = parts[2] if len(parts) >= 3 else ""
@@ -6467,6 +6853,33 @@ async def callbacks(cq: CallbackQuery):
     if user_id != owner_id:
         await safe_answer(cq, "Это не твоя панель", show_alert=True)
         return
+
+    # ---- WATCHDOG для зависшего busy ---------------------------------
+    try:
+        now = time.time()
+        busy_since = float(getattr(u, "_busy_since", 0.0) or 0.0)
+
+        # если busy включён, но ещё не помечен — помечаем старт
+        if getattr(u, "busy", False) and busy_since <= 0.0:
+            try:
+                setattr(u, "_busy_since", now)
+            except Exception:
+                pass
+
+        # если busy висит слишком долго — снимаем и сохраняем
+        if getattr(u, "busy", False) and busy_since > 0.0 and (now - busy_since) > 12.0:
+            u.busy = False
+            try:
+                setattr(u, "_busy_since", 0.0)
+            except Exception:
+                pass
+            try:
+                save_user_state(chat_id, owner_id)
+            except Exception:
+                pass
+    except Exception:
+        # никаких падений из-за сторожка
+        pass
 
     # логируем только валидные действия владельца
     log_user_event(chat_id, user_id, name, "callback", action, cq.data)
@@ -7525,7 +7938,7 @@ async def callbacks(cq: CallbackQuery):
             await schedule_edit(
                 cq.message,
                 text=f"Экипировка:\n{_equipment_summary(u, viewer_id=owner_id)}",
-                reply_markup=kb_equipment(owner_id, u, viewer_id=owner_id),
+                reply_markup=kb_equipment(owner_id, u),
             )
             await safe_answer(cq, "Экипировка")
             return
@@ -7588,42 +8001,6 @@ async def callbacks(cq: CallbackQuery):
         if gear_sub == "noop":
             await safe_answer(cq, "—")
             return
-
-
-    if action == "getnewtmpl":
-        base = getattr(u, "last_item_template", None)
-        base_name = base if isinstance(base, str) else (getattr(base, "name", None) if base else None)
-
-        if not base_name:
-            await safe_answer(cq, "Шаблон отсутствует", show_alert=True)
-            return
-
-        # КРИТИЧЕСКИЙ ГАРД: создавать заново можно только крафтабельное
-        if not is_item_creatable(base_name):
-            # очищаем битый шаблон, чтобы кнопка больше не появлялась
-            u.last_item_template = None
-            save_user_state(chat_id, owner_id)
-            await schedule_edit(
-                cq.message,
-                text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
-                reply_markup=kb_create_menu(owner_id),  # без активного предмета → меню выбора
-            )
-            await safe_answer(cq, "Этот предмет нельзя создать заново.", show_alert=True)
-            return
-
-        # ок, крафтим по шаблону
-        lvl = initial_level_for(base_name)
-        u.item = ItemState(name=base_name, level=lvl, alive=True)
-        u.stats.attempts += 1
-        save_user_state(chat_id, owner_id)
-
-        await schedule_edit(
-            cq.message,
-            text=panel_text(name, u, best_text=fmt_best(chat_id, owner_id), owner_id=owner_id),
-            reply_markup=kb_main(owner_id, u),
-        )
-        await safe_answer(cq, f"Выдано: {base_name}{'' if _is_ring(base_name) else f' +{lvl}'}")
-        return
 
     if action == "up":
         if mode not in ("n", "b"):
@@ -7884,6 +8261,15 @@ async def main():
         log.info("Webhook deleted")
     except Exception as e:
         log.warning("delete_webhook failed: %s", e)
+
+    # разовая миграция крыльев → плащ
+    try:
+        _migrate_all_states_wings_to_cloak_once()
+    except Exception as e:
+        try:
+            log.warning("wings→cloak migration failed (non-fatal): %s", e)
+        except Exception:
+            pass
 
     if HUB_CHAT_ID:
         try:
