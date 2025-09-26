@@ -1,25 +1,26 @@
-
-
 # -*- coding: utf-8 -*- 
 # R2 Online: симулятор заточки для групп
 
 from __future__ import annotations
-import os
-import asyncio
-import random
-import time
+
 from dataclasses import dataclass, field
-try:
-    from typing import Literal, Optional, List, Tuple, Dict, Set
-except ImportError:  # на старых версиях Python
-    from typing_extensions import Literal
-    from typing import Optional, List, Tuple, Dict, Set
-import sqlite3
-import json
+from typing import Optional, List, Dict, Tuple, Set, Literal
+import os
 from pathlib import Path
-from datetime import datetime
-import json as _json
-import re
+
+# если ещё не импортированы в верхней части файла:
+import asyncio, json, logging, random, sqlite3, time, uuid, re
+
+# aiogram-типы/исключения/фильтры, если их не было выше в модуле
+from aiogram import Bot
+from aiogram.types import BotCommand, InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery
+from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
+from aiogram.filters import Command
+
+# единый логгер (если не объявлен раньше)
+log = logging.getLogger(__name__)
+
+
 
 # --- .env загрузка ---
 try:
@@ -60,12 +61,13 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatType
 from aiogram.filters import CommandStart, Command
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+)
 from aiogram.types.error_event import ErrorEvent
 from aiogram.types import BotCommandScopeChatMember, BotCommandScopeChat
-from aiogram import Router
-from aiogram.filters import CommandStart
-from aiogram.enums import ParseMode, ChatType
+from datetime import datetime
+
 
 
 # ---------- логи ----------
@@ -73,7 +75,7 @@ import logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("r2-sharpen-bot")
 
-_STATE_CACHE: Dict[Tuple[int, int], "UserState"] = {}
+_STATE_CACHE: Dict[tuple[int, int], "UserState"] = {}
 
 # ---------- персистентное хранилище ----------
 DB_PATH = "/opt/origasim-data/state.sqlite3"   # фиксируем путь на постоянку
@@ -97,6 +99,7 @@ def _ensure_db_dir():
 def init_db():
     _ensure_db_dir()
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("PRAGMA journal_mode=WAL")
@@ -157,6 +160,16 @@ def init_db():
                 chance    INTEGER NOT NULL
             )
         """)
+
+        # --- announce_routes: маршрутизация объявлений из чатов ---
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS announce_routes(
+                src_chat_id  INTEGER PRIMARY KEY,
+                dst_chat_id  INTEGER NOT NULL,
+                dst_topic_id INTEGER
+            )
+        """)
+
 
         # Индексы истории создаём внутри _init_state_history после создания таблицы
 
@@ -241,6 +254,10 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_chest_chat_user_ts ON chest_rewards(chat_id, user_id, ts)")
 
         # --- players / players_global / memberships ---
+        # Совет: включаем FK, чтобы ON DELETE CASCADE реально работал
+        cur.execute("PRAGMA foreign_keys=ON")
+
+        # Локальные ники по чатам (наследие)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS players(
                 chat_id      INTEGER NOT NULL,
@@ -254,6 +271,7 @@ def init_db():
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_chat_nick ON players(chat_id, nickname)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_seen ON players(chat_id, last_seen_ts DESC)")
 
+        # Глобальная карточка игрока
         cur.execute("""
             CREATE TABLE IF NOT EXISTS players_global(
                 user_id      INTEGER PRIMARY KEY,
@@ -262,6 +280,7 @@ def init_db():
                 last_seen_ts INTEGER NOT NULL
             )
         """)
+        # Миграции полей
         cur.execute("PRAGMA table_info(players_global)")
         pg_cols = [c[1] for c in cur.fetchall()]
         if "class_name" not in pg_cols:
@@ -270,10 +289,16 @@ def init_db():
             cur.execute("ALTER TABLE players_global ADD COLUMN level INTEGER NOT NULL DEFAULT 1")
         if "xp" not in pg_cols:
             cur.execute("ALTER TABLE players_global ADD COLUMN xp INTEGER NOT NULL DEFAULT 0")
-        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uniq_players_global_nick ON players_global(nickname)")
+
+        # ЕДИНСТВЕННЫЙ уникальный индекс на ник (IGNORE: второй дубликат)
+        cur.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_players_global_nickname
+            ON players_global(nickname)
+        """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_global_seen ON players_global(last_seen_ts DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_players_global_level_xp ON players_global(level, xp)")
 
+        # Членство игрока в чатах
         cur.execute("""
             CREATE TABLE IF NOT EXISTS memberships(
                 chat_id      INTEGER NOT NULL,
@@ -286,31 +311,6 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_chat_seen ON memberships(chat_id, last_seen_ts DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_chat ON memberships(chat_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_memberships_user_seen ON memberships(user_id, last_seen_ts DESC)")
-
-        # --- announce_routes ---
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS announce_routes(
-                src_chat_id  INTEGER PRIMARY KEY,
-                dst_chat_id  INTEGER NOT NULL,
-                dst_topic_id INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-
-        # --- audit_events ---
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS audit_events(
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts         INTEGER NOT NULL,
-                chat_id    INTEGER NOT NULL,
-                user_id    INTEGER NOT NULL,
-                user_name  TEXT    NOT NULL,
-                kind       TEXT    NOT NULL,
-                action     TEXT    NOT NULL,
-                payload    TEXT    NOT NULL
-            )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_user_ts ON audit_events(user_id, ts DESC)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_chat_ts ON audit_events(chat_id, ts DESC)")
 
         # --- migrate from legacy players -> players_global/memberships (one-time) ---
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='players'")
@@ -341,22 +341,24 @@ def init_db():
 
 def _init_state_history():
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS state_history(
-            user_id INTEGER NOT NULL,
-            chat_id INTEGER NOT NULL,
-            ts      INTEGER NOT NULL,
-            source  TEXT,
-            data    TEXT,
-            PRIMARY KEY (user_id, chat_id, ts)
-        )
-    """)
-    cur.execute("""
-        CREATE INDEX IF NOT EXISTS idx_state_hist_main
-        ON state_history(user_id, chat_id, ts)
-    """)        con.commit()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS state_history(
+                user_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                ts      INTEGER NOT NULL,
+                source  TEXT,
+                data    TEXT,
+                PRIMARY KEY (user_id, chat_id, ts)
+            )
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_state_hist_main
+            ON state_history(user_id, chat_id, ts)
+        """)
+        con.commit()
     finally:
         con.close()
 
@@ -382,8 +384,16 @@ if _admin_env:
 
 # Кто может видеть скрытые боевые статы / тест урона
 TESTER_IDS: set[int] = set()  # при желании наполни или читай из env
+# --- привилегии (шима) -------------------------------------------------------
 def _is_privileged(user_id: int) -> bool:
-    return (user_id in ADMIN_IDS) or (user_id in TESTER_IDS)
+    """
+    Единая точка проверки «привилегий» для UI (например, открытия манекена).
+    По умолчанию считаем, что привилегирован = админ.
+    """
+    try:
+        return bool(is_admin(user_id))
+    except Exception:
+        return False
 
 
 HUB_CHAT_ID  = int(os.getenv("HUB_CHAT_ID", "0") or 0)        # -100xxxxxxxxxx
@@ -395,11 +405,11 @@ ADMIN_LOG_CHAT_ID = int(os.getenv("ADMIN_LOG_CHAT_ID", "0") or 0)
 # Глобальная ссылка на Bot (заполните позже при инициализации)
 BOT_SINGLETON: Optional[Bot] = None
 
-# ---------- админ-логирование ----------
-ADMIN_LOG_CHAT_ID = int(os.getenv("ADMIN_LOG_CHAT_ID", "0"))  # если >0 — присылать апы в этот чат
+
 LOG_DIR = os.getenv("LOG_DIR", "/opt/origasim-data/logs")
 LOG_FILE = os.path.join(LOG_DIR, "upgrades.ndjson")
-EVENT_LOG_FILE = os.path.join(LOG_DIR, "events.ndjson")  # новые события пользователя (команды/нажатия)
+EVENT_LOG_FILE = os.path.join(LOG_DIR, "events.ndjson")
+
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
@@ -410,25 +420,35 @@ def _ensure_log_dir():
     except Exception:
         pass
 
-def get_announce_route(src_chat_id: int, *, fallback_topic_id: int | None = None) -> tuple[int, int]:
+_ensure_log_dir()
+
+
+def get_announce_route(src_chat_id: int, *, fallback_topic_id: Optional[int] = None) -> tuple[int, int]:
     """
-    Возвращает основное место публикации для чата-источника (локальная публикация).
-    HUB больше НЕ перехватывает маршрут здесь — он реализуется как отдельный дубль.
+    Возвращает маршрут публикации для чата-источника.
+    Если таблицы нет/нет записи — публикуем в исходный чат/ту же тему.
     """
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
-        cur.execute("SELECT dst_chat_id, dst_topic_id FROM announce_routes WHERE src_chat_id=?", (int(src_chat_id),))
-        row = cur.fetchone()
+        try:
+            cur.execute(
+                "SELECT dst_chat_id, dst_topic_id FROM announce_routes WHERE src_chat_id=?",
+                (int(src_chat_id),)
+            )
+            row = cur.fetchone()
+        except sqlite3.OperationalError:
+            row = None  # таблицы нет — фоллбэк
+
         if row:
             return int(row[0]), int(row[1] or 0)
-        # фоллбэк — в тот же чат/ту же тему (если была)
         return int(src_chat_id), int(fallback_topic_id or 0)
     finally:
         con.close()
 
 
-async def announce_to_game_chat(src_chat_id: int, text: str, *, src_topic_id: int | None = None):
+async def announce_to_game_chat(src_chat_id: int, text: str, *, src_topic_id: Optional[int] = None):
     if not globals().get("BOT_SINGLETON"):
         return
 
@@ -454,7 +474,7 @@ async def announce_to_game_chat(src_chat_id: int, text: str, *, src_topic_id: in
             if not ok_hub:
                 log.warning("announce_to_game_chat: HUB delivery failed (HUB_CHAT_ID=%s, HUB_TOPIC_ID=%s)", HUB_CHAT_ID, HUB_TOPIC_ID)
 
-async def _send_message_safe(chat_id: int, text: str, *, topic_id: int | None = None) -> bool:
+async def _send_message_safe(chat_id: int, text: str, *, topic_id: Optional[int] = None) -> bool:
     if not globals().get("BOT_SINGLETON"):
         log.warning("_send_message_safe: BOT_SINGLETON is None")
         return False
@@ -488,7 +508,7 @@ async def _hub_ping_once():
 
 
 # рядом с announce_to_game_chat
-async def announce_level_up(user_name: str, new_lvl: int, src_chat_id: int, *, src_topic_id: int | None = None):
+async def announce_level_up(user_name: str, new_lvl: int, src_chat_id: int, *, src_topic_id: Optional[int] = None):
     await announce_to_game_chat(
         src_chat_id,
         f"🎉 {user_name} достиг {new_lvl} уровня",
@@ -512,10 +532,20 @@ def _env_int(name: str, default: int) -> int:
     except Exception:
         return default
 
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    if v is None:
+        return default
+    return str(v).strip().lower() in {"1", "true", "yes", "on", "y"}
+
+
 EDIT_RATE_SECONDS = _env_float("EDIT_RATE_SECONDS", 1.5)
 EDIT_DEBOUNCE_MS  = _env_int("EDIT_DEBOUNCE_MS", 350)
-USER_COOLDOWN_SEC = _env_float("USER_COOLDOWN_MS", 350) / 1000.0
-FLOOD_FALLBACK    = _env_int("FLOOD_FALLBACK", 1) == 1
+_user_cd_sec = _env_float("USER_COOLDOWN_SEC", 0.35)
+_user_cd_ms  = _env_float("USER_COOLDOWN_MS", _user_cd_sec * 1000.0)
+USER_COOLDOWN_SEC = float(_user_cd_ms) / 1000.0
+
+FLOOD_FALLBACK    = _env_bool("FLOOD_FALLBACK", True)
 RETRY_THRESHOLD   = _env_float("RETRY_THRESHOLD_SEC", 3.0)
 
 # ---------- предметы и шансы ----------
@@ -783,7 +813,7 @@ EQUIP_CONFIG = {
 try:
     Dice  # уже объявлен выше?
 except NameError:  # на случай вставки очень высоко
-    Dice = Tuple[int, int, int]
+    Dice = tuple[int, int, int]
 
 LvlStats = Dict[int, Dict[str, int | Dice]]  # level → {"dice": Dice, "acc": int, "crit": int?}
 Rates    = Dict[str, Dict[int, int]]         # "normal"|"blessed" → {to_level: pct}
@@ -952,6 +982,31 @@ def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
     # 2) фоллбэк — старые таблицы
     return int(EQUIP_CONFIG.get(item_name, {}).get(mode, {}).get(int(next_level), 0))
 
+def _item_ok_for_slot(item_name: str, slot: str) -> bool:
+    if slot == SLOT_GEAR:
+        return item_name in GEAR_ITEMS
+    if slot == SLOT_CLOAK:
+        return item_name in CLOAKS
+    if slot == SLOT_WEAPON:
+        return slot_for_item(item_name) == SLOT_WEAPON
+    if slot == SLOT_ARMOR:
+        return item_name in {
+            ARMOR, CHAIN_ARMOR, DARK_ARMOR,
+            MITHRIL_HEAVY_ARMOR, MAGIC_IRON_ARMOR, MAGIC_CHAIN_ARMOR,
+            MITHRIL_LIGHT_ARMOR, VELKEN_ARMOR, GLORY_ARMOR,
+            IFRIT_ARMOR_H, IFRIT_ARMOR_A, IFRIT_ARMOR_L,
+        }
+    if slot == SLOT_HELMET:
+        return item_name in {HELMET, MITHRIL_HELMET, VELKEN_MASK, DARK_MASK}
+    if slot == SLOT_GLOVES:
+        return item_name in {GLOVES, MITHRIL_GLOVES, STRENGTH_GLOVES, VELKEN_GLOVES, DARK_GLOVES}
+    if slot == SLOT_BOOTS:
+        return item_name in {BOOTS, MITHRIL_BOOTS, VELKEN_BOOTS, DARK_BOOTS}
+    if is_ring_slot(slot):
+        return _is_ring(item_name)
+    return False
+
+
 
 def initial_level_for(template_name: str) -> int:
     it = ITEMS.get(template_name)
@@ -972,15 +1027,19 @@ def _weapon_stats_for(name: str, level: int) -> Optional[Dict[str, object]]:
     # фоллбэк на таблицы «legacy»
     return _weapon_stats_for_legacy(name, level)
 
-def _damage_range(dice: Dice) -> Tuple[int, int]:
+def _damage_range(dice: Dice) -> tuple[int, int]:
     n, sides, bonus = dice
     return n*1 + bonus, n*sides + bonus
 
 def _fmt_damage(dice: Dice) -> str:
     n, sides, bonus = dice
     mn, mx = _damage_range(dice)
-    sign = "+" if bonus >= 0 else ""
-    return f"{n}D{sides}{sign}{bonus} ({mn}–{mx})"
+    if bonus == 0:
+        core = f"{n}D{sides}"
+    else:
+        sign = "+" if bonus > 0 else ""
+        core = f"{n}D{sides}{sign}{bonus}"
+    return f"{core} ({mn}–{mx})"
 
 def _weapon_stats_for_legacy(name: str, level: int) -> Optional[Dict[str, object]]:
     """
@@ -994,7 +1053,7 @@ def _weapon_stats_for_legacy(name: str, level: int) -> Optional[Dict[str, object
 
     # --- Двуручный меч ---
     if name == TWO_HANDED_SWORD:
-        table_ts: Dict[int, Tuple[Dice, int]] = {
+        table_ts: Dict[int, tuple[Dice, int]] = {
             0: ((2, 7,  1),  1),
             1: ((2, 7,  2),  1),
             2: ((2, 7,  3),  2),
@@ -1012,7 +1071,7 @@ def _weapon_stats_for_legacy(name: str, level: int) -> Optional[Dict[str, object
     # --- Адские катары ---
     if name == HELL_KATARS:
         # level: ((dice), acc, crit%)
-        table_hk: Dict[int, Tuple[Dice, int, int]] = {
+        table_hk: Dict[int, tuple[Dice, int, int]] = {
             0: ((2, 7,  0),  1, 24),
             1: ((2, 7,  1),  2, 27),
             2: ((2, 7,  2),  3, 30),
@@ -1029,7 +1088,7 @@ def _weapon_stats_for_legacy(name: str, level: int) -> Optional[Dict[str, object
 
     return None
 
-def item_stats_lines(it, viewer_id: int | None = None) -> list[str]:
+def item_stats_lines(it, viewer_id: Optional[int] = None) -> list[str]:
     """
     Небольшой блок строк со статами предмета (для отображения).
     Статы видны только привилегированным (админам/тестерам).
@@ -1288,7 +1347,7 @@ def _collect_unique_item_names() -> set[str]:
     for const in [
         "DAMASCUS_HALBERD",
         "IFRIT_SWORD",
-        "BLOOD_JAMADHARS",  # Джамадхары убийцы
+        "JAMADHARS",
         "KRIS",
         "JUSTICE_SWORD",
         "PRIEST_SCEPTER",
@@ -1302,6 +1361,14 @@ def _collect_unique_item_names() -> set[str]:
         if isinstance(val, str) and val:
             names.add(val)
     return names
+
+def is_ring_slot(slot: Optional[str]) -> bool:
+    """
+    Унифицированная проверка «слот — кольцевой?».
+    Допускаем 'ring', 'ring1', 'ring2'.
+    """
+    s = (slot or "").strip().lower()
+    return s in {"ring", "ring1", "ring2"}
 
 
 # ---------- УВЕДОМЛЕНИЯ: уникальные предметы (с любого уровня) ----------
@@ -1317,12 +1384,11 @@ def is_unique_item(name: str) -> bool:
 # === PATCH 3: STATS ONLY FROM EQUIPPED ========================================
 
 def iter_equipped_items(u: "UserState"):
-    """Итерирует по всем предметам, влияющим на статы — ТОЛЬКО из u.equipment."""
     if not u or not getattr(u, "equipment", None):
         return
     eq = u.equipment
-    for key in (SLOT_WEAPON, SLOT_GEAR, SLOT_ARMOR, SLOT_HELMET, SLOT_MASK,
-            SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK, SLOT_RING1, SLOT_RING2):
+    for key in (SLOT_WEAPON, SLOT_GEAR, SLOT_ARMOR, SLOT_HELMET,
+                SLOT_GLOVES, SLOT_BOOTS, SLOT_CLOAK, SLOT_RING1, SLOT_RING2):
         it = eq.get(key)
         if it and getattr(it, "alive", True):
             yield it
@@ -1508,18 +1574,6 @@ ALL_ITEMS: set[str] = {item for items in CATEGORIES.values() for item in items}
 
 CLASSLESS_CATEGORIES = {"Кольца"}
 
-# запрещённые сочетания щита с конкретным оружием
-KNIGHT_NO_SHIELD_WEAPONS = {HALBERD, DAMASCUS_HALBERD}
-RANGER_NO_SHIELD_WEAPONS = {ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW, GNOME_GUN}
-SUMMONER_NO_SHIELD_WEAPONS = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB}
-
-TWO_HANDED_OR_SHIELD_FORBIDDEN = {
-    HALBERD, DAMASCUS_HALBERD,
-    ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW,
-    GNOME_GUN,
-    ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB,
-}
-
 # --- классы игроков (должны быть объявлены до CLASS_ALLOWED) ---
 CLASS_KNIGHT   = "Рыцарь"
 CLASS_RANGER   = "Рейнджер"
@@ -1626,9 +1680,25 @@ CLASS_ALLOWED[CLASS_SUMMONER]|= {WATER_ORB, IFRIT_ARMOR_L}
 
 
 # --- щит + оружие: правила совместимости ---
-ORB_NAMES = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB}
+ORB_NAMES = {ORB_SUMMONER, ORB_ZEPHYROS, JUPITER_ORB, PIERCING_WIND_ORB, WATER_ORB}
 
-def _shield_combo_allowed(pclass: str | None, weapon_name: str) -> bool:
+_TWO_HANDED_WEAPONS = {
+    HALBERD, DAMASCUS_HALBERD,
+    TWO_HANDED_SWORD,
+    ELF_BOW, RAVEN_LONGBOW, HUNTER_BOW,
+    GNOME_GUN,
+}
+
+# Явные исключения: с этими двуручными можно щит (если решишь разрешить)
+ALLOW_SHIELD_WITH_WEAPON: set[str] = set()
+
+def is_two_handed(weapon_name: str | None) -> bool:
+    if not weapon_name:
+        return False
+    return weapon_name in _TWO_HANDED_WEAPONS
+
+
+def _shield_combo_allowed(pclass: Optional[str], weapon_name: str) -> bool:
     # Запрещаем со всеми орбами
     if weapon_name in ORB_NAMES:
         return False
@@ -1679,8 +1749,8 @@ def build_items_kb(category: str) -> InlineKeyboardMarkup:
 
 
 
-def items_to_unequip_for_class(u: UserState, new_class: Optional[str], *, drop_all: bool) -> List[Tuple[str, ItemState]]:
-    to_drop: List[Tuple[str, ItemState]] = []
+def items_to_unequip_for_class(u: UserState, new_class: Optional[str], *, drop_all: bool) -> List[tuple[str, ItemState]]:
+    to_drop: List[tuple[str, ItemState]] = []
     for slot in ALL_SLOTS:
         it = u.equipment.get(slot)
         if not it:
@@ -1725,6 +1795,7 @@ def is_valid_class(name: Optional[str]) -> bool:
 
 def get_player_class(user_id: int) -> Optional[str]:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT class_name FROM players_global WHERE user_id=?", (user_id,))
@@ -1738,9 +1809,10 @@ def _xp_next(level: int) -> int:
     level = max(1, int(level))
     return 100 + 50*level + 25*level*level
 
-def get_player_progress(user_id: int) -> Tuple[int, int, int]:
+def get_player_progress(user_id: int) -> tuple[int, int, int]:
     """Возвращает (level, xp, xp_next)."""
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT level, xp FROM players_global WHERE user_id=?", (user_id,))
@@ -1755,6 +1827,7 @@ def get_player_progress(user_id: int) -> Tuple[int, int, int]:
 
 def _set_player_progress(user_id: int, level: int, xp: int):
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         now = int(time.time())
@@ -1802,7 +1875,7 @@ def _xp_base_for_item(name: str) -> int:
 
     return int(round(base * mult))
 
-def grant_xp_for_upgrade(user_id: int, item_name: str, cur_level: int, success: bool, mode_key: str) -> Tuple[int, int]:
+def grant_xp_for_upgrade(user_id: int, item_name: str, cur_level: int, success: bool, mode_key: str) -> tuple[int, int]:
     """
     Начисляет XP за попытку (cur_level -> cur_level+1). Возвращает (получено_xp, уровней_получено).
     mode_key: 'normal' | 'blessed'
@@ -1890,7 +1963,7 @@ async def apply_level_rewards(prev_lvl: int, new_lvl: int, u: UserState, chat_id
 
     return "\n".join(notes)
 
-def grant_xp_for_chest_open(user_id: int, tier: str) -> Tuple[int, int]:
+def grant_xp_for_chest_open(user_id: int, tier: str) -> tuple[int, int]:
     """
     XP за открытие сундука. Меньше, чем за ап. Больше для более высокого тира (легендарный — больше всего).
     Возвращает (получено_xp, уровней_получено). Числа игроку не показываем.
@@ -1947,6 +2020,7 @@ def set_player_class(user_id: int, class_name: str) -> Optional[str]:
     if not is_valid_class(class_name):
         return "Неизвестный класс"
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         now = int(time.time())
@@ -2005,6 +2079,10 @@ GEAR_ITEMS = GEAR_SHIELDS | GEAR_BRACELETS
 CLOAKS = {CLOAK_OF_PROTECTION, WINGS, SOUL_WINGS}
 
 def _equipment_summary(u: "UserState", viewer_id: int | None = None) -> str:
+    eq = u.equipment or {}
+    eq.setdefault("ring1", None)
+    eq.setdefault("ring2", None)
+
     """
     Порядок:
       1) Оружие
@@ -2016,24 +2094,31 @@ def _equipment_summary(u: "UserState", viewer_id: int | None = None) -> str:
       7) Плащ
       8) Кольца
     """
-    eq = u.equipment or {}
-    eq.setdefault("ring1", None)
-    eq.setdefault("ring2", None)
 
-    def _lbl(it): return item_label(it) if it else "—"
+    def _safe_label(x):
+        try:
+            return item_label(x) if x else "—"
+        except Exception:
+            # если item_label ещё не объявлен к моменту вызова
+            if not x:
+                return "—"
+            nm = getattr(x, "name", None) or str(x)
+            pl = getattr(x, "level", None)
+            return f"{nm}+{pl}" if isinstance(pl, int) and pl > 0 else nm
 
     lines = []
-    lines.append(f"{slot_display_name('weapon')}: {_lbl(eq.get('weapon'))}")
-    lines.append(f"{slot_display_name('gear')}: {_lbl(eq.get('gear'))}")   # ← единый слот
-    lines.append(f"{slot_display_name('armor')}: {_lbl(eq.get('armor'))}")
+    lines.append(f"{slot_display_name('weapon')}: {_safe_label(eq.get('weapon'))}")
+    lines.append(f"{slot_display_name('gear')}: {_safe_label(eq.get('gear'))}")
+    lines.append(f"{slot_display_name('armor')}: {_safe_label(eq.get('armor'))}")
     helm = eq.get("helmet") or eq.get("mask")
-    lines.append(f"{slot_display_name('helmet')}: {_lbl(helm)}")
-    lines.append(f"{slot_display_name('gloves')}: {_lbl(eq.get('gloves'))}")
-    lines.append(f"{slot_display_name('boots')}:  {_lbl(eq.get('boots'))}")
-    lines.append(f"{slot_display_name('cloak')}:  {_lbl(eq.get('cloak'))}")
-    lines.append(f"{slot_display_name('ring1')}:  {_lbl(eq.get('ring1'))}")
-    lines.append(f"{slot_display_name('ring2')}:  {_lbl(eq.get('ring2'))}")
+    lines.append(f"{slot_display_name('helmet')}: {_safe_label(helm)}")
+    lines.append(f"{slot_display_name('gloves')}: {_safe_label(eq.get('gloves'))}")
+    lines.append(f"{slot_display_name('boots')}:  {_safe_label(eq.get('boots'))}")
+    lines.append(f"{slot_display_name('cloak')}:  {_safe_label(eq.get('cloak'))}")
+    lines.append(f"{slot_display_name('ring1')}:  {_safe_label(eq.get('ring1'))}")
+    lines.append(f"{slot_display_name('ring2')}:  {_safe_label(eq.get('ring2'))}")
     return "\n".join(lines)
+
 
 
 def _candidate_items_for_slot(u: "UserState", slot: str, owner_id: int) -> tuple[list[int], bool]:
@@ -2048,36 +2133,16 @@ def _candidate_items_for_slot(u: "UserState", slot: str, owner_id: int) -> tuple
         except Exception:
             return True
 
-    def _ok_for_slot(it_name: str) -> bool:
-        if slot == "gear":
-            return it_name in GEAR_ITEMS
-        if slot == "cloak":
-            return it_name in CLOAKS
-        if slot == "weapon":
-            return slot_for_item(it_name) == SLOT_WEAPON
-        if slot == "armor":
-            return it_name in {ARMOR, CHAIN_ARMOR, DARK_ARMOR, MITHRIL_HEAVY_ARMOR, MAGIC_IRON_ARMOR,
-                               MAGIC_CHAIN_ARMOR, MITHRIL_LIGHT_ARMOR, VELKEN_ARMOR, GLORY_ARMOR}
-        if slot in ("helmet", "mask"):
-            return it_name in {HELMET, MITHRIL_HELMET, VELKEN_MASK, DARK_MASK}
-        if slot == "gloves":
-            return it_name in {GLOVES, MITHRIL_GLOVES, STRENGTH_GLOVES, VELKEN_GLOVES, DARK_GLOVES}
-        if slot == "boots":
-            return it_name in {BOOTS, MITHRIL_BOOTS, VELKEN_BOOTS, DARK_BOOTS}
-        if slot in ("ring1", "ring2"):
-            return _is_ring(it_name)
-        return False
-
     # инвентарь
     for idx, it in enumerate(u.inventory):
         if not it or not getattr(it, "alive", True):
             continue
-        if _ok_for_slot(it.name) and _allow_for_class(it.name):
+        if _item_ok_for_slot(it.name, slot) and _allow_for_class(it.name):
             inv_candidates.append(idx)
 
     # из руки
     if u.item and getattr(u.item, "alive", True):
-        hand_candidate = _ok_for_slot(u.item.name) and _allow_for_class(u.item.name)
+        hand_candidate = _item_ok_for_slot(u.item.name, slot) and _allow_for_class(u.item.name)
 
     return inv_candidates, hand_candidate
 
@@ -2091,10 +2156,26 @@ def equip_from_hand_to_slot(u: "UserState", slot: str, owner_id: int) -> tuple[b
     if pclass and not is_item_allowed_for_class(pclass, it.name):
         return False, f"{it.name} недоступен для твоего класса"
 
-    # в «gear» теперь кладём как есть, без подслотов
     target_slot = slot
-    if slot == "gear" and it.name not in GEAR_ITEMS:
-        return False, "Этот предмет не подходит в «Снаряжение»"
+
+    # строгая проверка "подходит ли в слот"
+    if not _item_ok_for_slot(it.name, target_slot):
+        return False, "Этот предмет сюда не подходит"
+
+    # совместимость с оружием/снаряжением
+    if target_slot == SLOT_GEAR:
+        err = validate_gear_with_weapon(pclass, u.equipment.get(SLOT_WEAPON), it)
+        if err:
+            return False, err
+
+    if target_slot == SLOT_WEAPON:
+        gear = u.equipment.get(SLOT_GEAR)
+        if gear and not _gear_combo_allowed(pclass, it.name, gear.name):
+            # либо снимаем gear (если есть место), либо ошибка
+            if len(u.inventory) >= u.inv_capacity:
+                return False, "Нельзя надеть: несовместимо с текущим снаряжением, а в инвентаре нет места, чтобы его снять."
+            u.inventory.append(gear)
+            u.equipment[SLOT_GEAR] = None
 
     prev = u.equipment.get(target_slot)
     if prev:
@@ -2107,6 +2188,8 @@ def equip_from_hand_to_slot(u: "UserState", slot: str, owner_id: int) -> tuple[b
     return True, f"Надето: {item_label(u.equipment[target_slot])}"
 
 def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_id: int) -> tuple[bool, str]:
+    # Нормализация входного слота
+    slot = (slot or "").strip().lower()
     if inv_idx < 0 or inv_idx >= len(u.inventory):
         return False, "Нет такого слота инвентаря"
     it = u.inventory[inv_idx]
@@ -2117,9 +2200,32 @@ def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_
     if pclass and not is_item_allowed_for_class(pclass, it.name):
         return False, f"{it.name} недоступен для твоего класса"
 
-    target_slot = slot
-    if slot == "gear" and it.name not in GEAR_ITEMS:
-        return False, "Этот предмет не подходит в «Снаряжение»"
+    # Разрешаем 'ring' как тип — выбираем реальный слот через текущую экипировку
+    if slot == SLOT_RING:
+        # resolve_slot_for_item сам вернёт ring1/ring2 с учётом занятости
+        target_slot = resolve_slot_for_item(u, it.name)
+        if not target_slot:
+            return False, "Не удалось определить слот для кольца"
+    else:
+        target_slot = slot
+
+    # строгая проверка "подходит ли в слот"
+    if not _item_ok_for_slot(it.name, target_slot):
+        return False, "Этот предмет сюда не подходит"
+
+    # совместимость "оружие ↔ gear"
+    if target_slot == SLOT_GEAR:
+        err = validate_gear_with_weapon(pclass, u.equipment.get(SLOT_WEAPON), it)
+        if err:
+            return False, err
+
+    if target_slot == SLOT_WEAPON:
+        gear = u.equipment.get(SLOT_GEAR)
+        if gear and not _gear_combo_allowed(pclass, it.name, gear.name):
+            if len(u.inventory) >= u.inv_capacity:
+                return False, "Нельзя надеть: несовместимо с текущим снаряжением, а в инвентаре нет места, чтобы его снять."
+            u.inventory.append(gear)
+            u.equipment[SLOT_GEAR] = None
 
     prev = u.equipment.get(target_slot)
     if prev and len(u.inventory) >= u.inv_capacity:
@@ -2183,7 +2289,6 @@ def slot_for_item(item_name: str) -> Optional[str]:
         RARKI_PRECISION_SWORD,
     }:
         return SLOT_WEAPON
-    # ... (оставьте ваш существующий маппинг для остальных категорий)
 
     # Доспехи
     if item_name in {
@@ -2231,22 +2336,14 @@ def slot_for_item(item_name: str) -> Optional[str]:
     if item_name in (IFRIT_ARMOR_H, IFRIT_ARMOR_A, IFRIT_ARMOR_L):
         return SLOT_ARMOR
 
+    log.warning("slot_for_item: неизвестный предмет %r → None", item_name)
     return None
 
-# --- ВАЖНО: резолвер реального слота с учётом состояния пользователя ---
-def is_ring_slot(slot: str) -> bool:
-    return slot in {SLOT_RING1, SLOT_RING2}
-
 def resolve_slot_for_item(u: "UserState", item_name: str, preferred_slot: Optional[str] = None) -> Optional[str]:
-    """
-    Преобразует типовой слот (в т.ч. 'ring') в реальный слот пользователя.
-    - Если передан preferred_slot и он валиден для предмета — используем его.
-    - Для колец выбираем ring1/ring2: сначала preferred_slot, затем пустой, затем тот, что уже занят.
-    - Для прочих предметов возвращает фиксированный слот (как и раньше).
-    """
     base_slot = slot_for_item(item_name)
     if base_slot is None:
         return None
+    # дальше — как у тебя
 
     # Не-кольца: слот фиксированный
     if base_slot != SLOT_RING:
@@ -2466,6 +2563,28 @@ def _label_with_base_plus(item_name: str) -> str:
     bp = _base_plus_for(item_name)
     return f"{item_name}+{bp}" if bp > 0 else item_name
 
+def _chest_min_plus(name: str) -> Optional[int]:
+    # сначала из нового реестра (если когда-то появится min_chest_plus),
+    # затем из явной карты CHEST_UNIQUE_MIN_LVL
+    try:
+        v = NEW_CHEST_UNIQUE_MIN_LVL.get(name)  # из реестра ITEMS
+        if v is not None:
+            return int(v)
+    except Exception:
+        pass
+    return CHEST_UNIQUE_MIN_LVL.get(name)
+
+def apply_chest_min_plus(item_name: str, level: int) -> int:
+    """
+    Возвращает уровень не ниже минимального для сундуковых уникалок.
+    Используйте при выдаче награды типа ("equip", name, level_from_rewards).
+    """
+    m = _chest_min_plus(item_name)
+    if m is None:
+        return int(level)
+    return max(int(level), int(m))
+
+
 
 # сверху
 NICK_MIN = 3
@@ -2473,9 +2592,12 @@ NICK_MAX = 20
 
 # заменить _validate_nick на:
 import re
-_NICK_RE = re.compile(rf"^[A-Za-z0-9А-Яа-яЁё _-]{{{NICK_MIN},{NICK_MAX}}}$")
+_NICK_RE = re.compile(
+    rf"^[A-Za-z0-9А-Яа-яЁё _\-]{{{NICK_MIN},{NICK_MAX}}}$"
+)
 
-def _validate_nick(nick: str) -> Optional[str]:
+
+def _validate_nick(nick: str) -> str | None:
     nick = (nick or "").strip()
     if not (NICK_MIN <= len(nick) <= NICK_MAX):
         return f"Ник должен быть длиной от {NICK_MIN} до {NICK_MAX} символов"
@@ -2486,6 +2608,7 @@ def _validate_nick(nick: str) -> Optional[str]:
 
 def ensure_player(chat_id: int, user_id: int, fallback_name: str) -> None:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         # players_global
@@ -2500,7 +2623,7 @@ def ensure_player(chat_id: int, user_id: int, fallback_name: str) -> None:
             if len(base) > NICK_MAX:
                 base = base[:NICK_MAX]
             nick = base if not _validate_nick(base) else f"player{user_id % 10000}"
-            # гарантируем уникальность ника глобально
+                # гарантируем уникальность ника глобально
             for i in range(0, 100):
                 trial = nick if i == 0 else (nick[:max(1, NICK_MAX - len(str(i)) - 1)] + f"_{i}").strip("_")
                 try:
@@ -2511,7 +2634,14 @@ def ensure_player(chat_id: int, user_id: int, fallback_name: str) -> None:
                     break
                 except sqlite3.IntegrityError:
                     continue
-        # memberships
+            else:
+                # крайний случай — добавим постфикс по времени
+                suffix = str(now % 100000)
+                trial = (nick[:max(1, NICK_MAX - len(suffix) - 1)] + f"_{suffix}").strip("_")
+                cur.execute(
+                    "INSERT INTO players_global(user_id, nickname, created_ts, last_seen_ts) VALUES (?, ?, ?, ?)",
+                    (user_id, trial, now, now)
+                )
         cur.execute("INSERT OR IGNORE INTO memberships(chat_id, user_id, last_seen_ts) VALUES (?, ?, ?)",
                     (chat_id, user_id, now))
         cur.execute("UPDATE memberships SET last_seen_ts=? WHERE chat_id=? AND user_id=?",
@@ -2520,11 +2650,12 @@ def ensure_player(chat_id: int, user_id: int, fallback_name: str) -> None:
     finally:
         con.close()
 
-def set_nickname(chat_id: int, user_id: int, nickname: str) -> Optional[str]:
+def set_nickname(chat_id: int, user_id: int, nickname: str) -> str | None:
     err = _validate_nick(nickname)
     if err:
         return err
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         now = int(time.time())
@@ -2547,10 +2678,9 @@ def set_nickname(chat_id: int, user_id: int, nickname: str) -> Optional[str]:
     finally:
         con.close()
 
-def get_nickname(chat_id: int, user_id: int) -> Optional[str]:
-    # chat_id не используется — можно убрать из сигнатуры выше и здесь.
+def get_nickname(user_id: int) -> str | None:
     con = sqlite3.connect(DB_PATH)
-
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT nickname FROM players_global WHERE user_id=?", (user_id,))
@@ -2560,7 +2690,7 @@ def get_nickname(chat_id: int, user_id: int) -> Optional[str]:
         con.close()
 
 def display_name(chat_id: int, user_id: int, fallback_name: str) -> str:
-    nick = get_nickname(chat_id, user_id)
+    nick = get_nickname(user_id)
     return nick or fallback_name
 
 
@@ -2584,11 +2714,15 @@ def _ensure_dummy(u: "UserState") -> DummyState:
         u.dummy = DummyState()
     else:
         d = u.dummy
-        if d.max_hp < 1:
-            d.max_hp = max(d.hp, 1)
-        if d.hp is None:
+        # восстановим валидные числа даже из «грязного» состояния
+        try:
+            if (getattr(d, "max_hp", 0) or 0) < 1:
+                d.max_hp = max(int(getattr(d, "hp", 0) or 0), 1)
+            if getattr(d, "hp", None) is None or int(d.hp) < 0:
+                d.hp = d.max_hp
+        except Exception:
+            d.max_hp = max(int(getattr(d, "max_hp", 0) or 0), 1)
             d.hp = d.max_hp
-    return u.dummy
 
 def _dummy_reset(u: UserState, hp: int | None = None):
     d = _ensure_dummy(u)
@@ -2650,9 +2784,6 @@ def _dummy_panel_text(name: str, u: UserState, owner_id: int) -> str:
         + (f"Последний удар: {last}\n" if last is not None else "")
     )
 
-
-
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 def kb_dummy(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
     _ensure_dummy(u)  # переменная d не используется
@@ -2876,7 +3007,7 @@ def _user_from_dict(d: dict) -> UserState:
 
 
 # ключ состояния — (chat_id, user_id)
-STATES: Dict[Tuple[int, int], UserState] = {}
+STATES: Dict[tuple[int, int], UserState] = {}
 
 # ---------- HELP: список пользовательских команд ----------
 def _user_help_text() -> str:
@@ -2931,6 +3062,7 @@ def load_user_state_at(chat_id: int, user_id: int, ts: int | None):
 
     if ts is None:
         con = sqlite3.connect(DB_PATH)
+        con.execute("PRAGMA foreign_keys=ON")
         try:
             cur = con.cursor()
             cur.execute("SELECT data FROM states WHERE chat_id=? AND user_id=?", (sc, user_id))
@@ -2956,11 +3088,12 @@ def load_user_state_at(chat_id: int, user_id: int, ts: int | None):
                 _save_user_state_raw(con, sc, user_id, u)
         finally:
             con.close()
-        _STATE_CACHE[(sc, user_id)] = u
+        STATES[(sc, user_id)] = u
         return u
 
     # историческое состояние
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -2996,11 +3129,12 @@ def save_user_state(chat_id: int, user_id: int):
     Сохранение текущего состояния из кэша; если кэша нет — подгрузим из БД (с миграцией).
     """
     sc = _state_chat(chat_id)
-    u = _STATE_CACHE.get((sc, user_id))
+    u = STATES.get((sc, user_id))
     if u is None:
         u = load_user_state_at(chat_id, user_id, None)
 
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         _push_state_history_with_con(con, sc, user_id, u)
         _save_user_state_raw(con, sc, user_id, u)
@@ -3069,7 +3203,7 @@ def _state_from_json(blob: str, chat_id: int, user_id: int) -> "UserState":
         ("inventory", inv),
         ("equipment", eq),
         ("stacks", dict(d.get("stacks") or {})),
-        ("inv_capacity", int(d.get("inv_capacity") or 40)),
+        ("inv_capacity", int(d.get("inv_capacity") or 25)),
         ("busy", bool(d.get("busy") or False)),
         ("last_item_template", d.get("last_item_template")),
     ]:
@@ -3106,6 +3240,8 @@ def _user_state_to_dict(u: "UserState") -> dict:
     eq = {}
     try:
         for k, v in (getattr(u, "equipment", {}) or {}).items():
+            if k == "wings":          # ← не сохраняем устаревший слот
+                continue
             eq[k] = _dump_item(v)
     except Exception:
         pass
@@ -3115,7 +3251,7 @@ def _user_state_to_dict(u: "UserState") -> dict:
         "inventory": [_dump_item(x) for x in (getattr(u, "inventory", []) or [])],
         "equipment": eq,
         "stacks": dict(getattr(u, "stacks", {}) or {}),
-        "inv_capacity": int(getattr(u, "inv_capacity", 40)),
+        "inv_capacity": int(getattr(u, "inv_capacity", 25)),  # ← уже корректно 25
         "busy": bool(getattr(u, "busy", False)),
         "last_item_template": getattr(u, "last_item_template", None),
         "stats": getattr(getattr(u, "stats", None), "__dict__", {}) or {},
@@ -3146,7 +3282,7 @@ def _default_user_state(chat_id: int, user_id: int) -> "UserState":
         ("inventory", []),
         ("equipment", {}),
         ("stacks", {}),
-        ("inv_capacity", 40),
+        ("inv_capacity", 25),
         ("busy", False),
         ("last_item_template", None),
     ]:
@@ -3167,6 +3303,7 @@ def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
                         mode: str, roll: int, chance: int) -> None:
     # 1) Запись в БД
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -3203,6 +3340,7 @@ def log_upgrade_success(*, chat_id: int, user_id: int, user_name: str,
 
 def log_chest_reward(*, chat_id: int, user_id: int, user_name: str, reward_text: str) -> None:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -3223,6 +3361,7 @@ def log_chest_reward(*, chat_id: int, user_id: int, user_name: str, reward_text:
 
 def fetch_recent_chest_rewards(limit: int = 30) -> List[Tuple]:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -3238,6 +3377,7 @@ def fetch_recent_chest_rewards(limit: int = 30) -> List[Tuple]:
 
 def fetch_recent_plus7plus(limit: int = 20) -> List[Tuple]:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -3251,7 +3391,7 @@ def fetch_recent_plus7plus(limit: int = 20) -> List[Tuple]:
     finally:
         con.close()
 
-def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 20, global_scope: bool = False) -> List[Tuple[str, int, int, int, int, int]]:
+def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 20, global_scope: bool = False) -> List[tuple[str, int, int, int, int, int]]:
     """
     Возвращает топ игроков по проценту удачи.
     База для расчёта — stats.success и stats.broken из таблицы states (по каждому user_id, chat_id).
@@ -3261,6 +3401,7 @@ def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 2
     Отсортировано по pct ↓, затем по total ↓.
     """
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         if global_scope:
@@ -3269,7 +3410,7 @@ def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 2
             cur.execute("SELECT user_id, data FROM states WHERE chat_id=?", (chat_id,))
         rows = cur.fetchall()
 
-        acc: Dict[int, Tuple[int, int]] = {}
+        acc: Dict[int, tuple[int, int]] = {}
         for uid, data in rows:
             try:
                 d = json.loads(data)
@@ -3286,7 +3427,7 @@ def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 2
             except Exception:
                 continue
 
-        candidates: List[Tuple[int, int, int, int]] = []
+        candidates: List[tuple[int, int, int, int]] = []
         for uid, (success, broken) in acc.items():
             total = success + broken
             if total < max(1, int(min_attempts)):
@@ -3308,7 +3449,7 @@ def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 2
         except Exception:
             pass
 
-        out: List[Tuple[str, int, int, int, int, int]] = []
+        out: List[tuple[str, int, int, int, int, int]] = []
         for uid, pct, success, broken in candidates:
             total = success + broken
             name = names.get(uid, f"user{uid}")
@@ -3322,6 +3463,7 @@ def fetch_lucktop(chat_id: Optional[int], min_attempts: int = 20, limit: int = 2
 
 def fetch_top_plus9(limit: int = 10) -> List[Tuple]:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -3338,6 +3480,7 @@ def fetch_top_plus9(limit: int = 10) -> List[Tuple]:
 
 def fetch_recent_upgrades(limit: int = 20) -> List[Tuple]:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -3350,9 +3493,10 @@ def fetch_recent_upgrades(limit: int = 20) -> List[Tuple]:
     finally:
         con.close()
 
-def get_best_achievement(chat_id: int, user_id: int) -> Optional[Tuple[str, int]]:
+def get_best_achievement(chat_id: int, user_id: int) -> Optional[tuple[str, int]]:
     """Глобальный рекорд пользователя: читаем из best_achievements при chat_id=0."""
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -3371,6 +3515,7 @@ def maybe_update_best(chat_id: int, user_id: int, item_name: str, level: int) ->
     """Глобальный рекорд: пишем только в строку с chat_id=0."""
     now = int(time.time())
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT level FROM best_achievements WHERE user_id=? AND chat_id=0", (user_id,))
@@ -3402,6 +3547,7 @@ def log_user_event(chat_id: int, user_id: int, user_name: str, kind: str, action
     ts = int(time.time())
     # в БД
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -3434,6 +3580,7 @@ def fetch_user_activity(chat_id: int, user_id: int, limit: int = 50) -> List[Tup
       src: 'upgrade' | 'chest' | 'event'
     """
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute(
@@ -3468,6 +3615,7 @@ def fetch_user_activity(chat_id: int, user_id: int, limit: int = 50) -> List[Tup
 def _fetch_players(chat_id: int, page: int, page_size: int = 30) -> List[Tuple]:
     off = max(0, (page - 1) * page_size)
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute(f"""
@@ -3489,6 +3637,7 @@ def _fetch_players(chat_id: int, page: int, page_size: int = 30) -> List[Tuple]:
 
 def _count_players(chat_id: int) -> int:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT COUNT(*) FROM memberships WHERE chat_id=?", (chat_id,))
@@ -3500,6 +3649,7 @@ def _count_players(chat_id: int) -> int:
 def _fetch_players_all(page: int, page_size: int = 50) -> List[Tuple]:
     off = max(0, (page - 1) * page_size)
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         # плюс9 считаем по всем чатам сразу
@@ -3520,6 +3670,7 @@ def _fetch_players_all(page: int, page_size: int = 50) -> List[Tuple]:
 
 def _count_players_all() -> int:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT COUNT(*) FROM players_global")
@@ -3529,7 +3680,7 @@ def _count_players_all() -> int:
         con.close()
 
 # ---------- анти-дубли для сообщений ----------
-MSG_CACHE: Dict[Tuple[int, int], Tuple[str, Tuple]] = {}
+MSG_CACHE: Dict[tuple[int, int], tuple[str, Tuple]] = {}
 
 def _markup_signature(markup: Optional[InlineKeyboardMarkup]) -> Optional[Tuple]:
     if not markup:
@@ -3549,7 +3700,7 @@ class _EditTask:
         self.markup = markup
 
 EDIT_QUEUES: Dict[int, asyncio.Queue] = {}
-EDIT_LAST_FOR_MSG: Dict[Tuple[int, int], _EditTask] = {}
+EDIT_LAST_FOR_MSG: Dict[tuple[int, int], _EditTask] = {}
 EDIT_WORKERS: Dict[int, asyncio.Task] = {}
 
 async def _edit_worker(chat_id: int):
@@ -3572,10 +3723,11 @@ async def _edit_worker(chat_id: int):
             await asyncio.sleep(wait)
 
         try:
-            # ⬇⬇⬇ ГАРД — здесь, ВНУТРИ try ⬇⬇⬇
             if BOT_SINGLETON is None:
+                # бота ещё нет: мягко откладываем задачу и корректно завершаем текущую
                 await asyncio.sleep(0.2)
                 await EDIT_QUEUES[chat_id].put(task)
+                queue.task_done()  # <— важно: не допускаем утечки unfinished_tasks
                 continue
 
             cached = MSG_CACHE.get((chat_id, task.message_id))
@@ -3643,7 +3795,7 @@ async def set_busy_ui(message: Message, owner_id: int, user_name: str, u: "UserS
     return
 
 # --- локи и кулдаун ---
-USER_LOCKS: Dict[Tuple[int, int], asyncio.Lock] = {}
+USER_LOCKS: Dict[tuple[int, int], asyncio.Lock] = {}
 def get_lock(chat_id: int, user_id: int) -> asyncio.Lock:
     key = (_state_chat(chat_id), user_id)
     lock = USER_LOCKS.get(key)
@@ -3652,7 +3804,7 @@ def get_lock(chat_id: int, user_id: int) -> asyncio.Lock:
         USER_LOCKS[key] = lock
     return lock
 
-USER_COOLDOWN_AT: Dict[Tuple[int, int], float] = {}
+USER_COOLDOWN_AT: Dict[tuple[int, int], float] = {}
 
 def _cooldown_ok(chat_id: int, user_id: int) -> bool:
     now = asyncio.get_running_loop().time()
@@ -3670,6 +3822,20 @@ async def safe_answer(cq: CallbackQuery, text: str, *, show_alert: bool = False)
         if "query is too old" in str(e).lower() or "invalid" in str(e).lower():
             return
         raise
+
+async def _safe_answer_once(cq: CallbackQuery, text: str = "Ок", *, show_alert: bool = False) -> None:
+    """
+    Отвечает на callback_query, игнорируя ситуации, когда уже отвечено
+    или запрос устарел. Никогда не бросает исключений наружу.
+    """
+    try:
+        await safe_answer(cq, text, show_alert=show_alert)
+    except Exception:
+        try:
+            # На всякий случай — прямой ответ Telegram API, если safe_answer недоступен
+            await cq.answer(text=text, show_alert=show_alert)
+        except Exception:
+            pass
 
 # ---------- UI ----------
 def fmt_state(u: "UserState") -> str:
@@ -3710,7 +3876,7 @@ def kb_class_select(owner_id: int) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="⬅ К панели", callback_data=f"u:{owner_id}:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-def decode_class_code(code: str) -> Optional[str]:
+def decode_class_code(code: str) -> str | None:
     return {
         "kn": CLASS_KNIGHT, "ra": CLASS_RANGER, "mg": CLASS_MAGE, "as": CLASS_ASSASSIN, "sm": CLASS_SUMMONER,
         "k": CLASS_KNIGHT,  "r": CLASS_RANGER,  "m": CLASS_MAGE,  "a": CLASS_ASSASSIN,  "s": CLASS_SUMMONER,
@@ -3875,8 +4041,8 @@ def inventory_text(u: "UserState", page: int) -> str:
     return "\n".join(lines)
 
 def _category_names() -> list[str]:
-     # Единая точка истины (совпадает с /help)
-     return list(CATEGORIES.keys())
+    # Единая точка истины (совпадает с /help)
+    return list(CATEGORIES.keys())
 
 def _filter_items_for_class(code_list: List[str], class_name: Optional[str]) -> List[tuple[str, str]]:
     """
@@ -3956,44 +4122,24 @@ def kb_broken(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="⬅ Панель", callback_data=f"u:{owner_id}:st")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-# наверху файла убедись, что есть:
-from typing import Optional
-
 def kb_equipment(owner_id: int, u: "UserState", viewer_id: int | None = None) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text="Оружие",      callback_data=f"u:{owner_id}:gear:choose:weapon:0"),
-         InlineKeyboardButton(text="Снаряжение",  callback_data=f"u:{owner_id}:gear:choose:gear:0")],
-        [InlineKeyboardButton(text="Доспех",      callback_data=f"u:{owner_id}:gear:choose:armor:0"),
-         InlineKeyboardButton(text="Шлем",        callback_data=f"u:{owner_id}:gear:choose:helmet:0")],
-        [InlineKeyboardButton(text="Перчатки",    callback_data=f"u:{owner_id}:gear:choose:gloves:0"),
-         InlineKeyboardButton(text="Сапоги",      callback_data=f"u:{owner_id}:gear:choose:boots:0")],
-        [InlineKeyboardButton(text="Плащ",        callback_data=f"u:{owner_id}:gear:choose:cloak:0")],
-        [InlineKeyboardButton(text="Кольцо 1",    callback_data=f"u:{owner_id}:gear:choose:ring1:0"),
-         InlineKeyboardButton(text="Кольцо 2",    callback_data=f"u:{owner_id}:gear:choose:ring2:0")],
+        [InlineKeyboardButton(text="Оружие",     callback_data=f"u:{owner_id}:gear:choose:weapon:0"),
+         InlineKeyboardButton(text="Снаряжение", callback_data=f"u:{owner_id}:gear:choose:gear:0")],
+        [InlineKeyboardButton(text="Доспех",     callback_data=f"u:{owner_id}:gear:choose:armor:0"),
+         InlineKeyboardButton(text="Шлем",       callback_data=f"u:{owner_id}:gear:choose:helmet:0")],
+        [InlineKeyboardButton(text="Перчатки",   callback_data=f"u:{owner_id}:gear:choose:gloves:0"),
+         InlineKeyboardButton(text="Сапоги",     callback_data=f"u:{owner_id}:gear:choose:boots:0")],
+        [InlineKeyboardButton(text="Плащ",       callback_data=f"u:{owner_id}:gear:choose:cloak:0")],
+        [InlineKeyboardButton(text="Кольцо 1",   callback_data=f"u:{owner_id}:gear:choose:ring1:0"),
+         InlineKeyboardButton(text="Кольцо 2",   callback_data=f"u:{owner_id}:gear:choose:ring2:0")],
     ]
     if viewer_id is not None and _is_privileged(viewer_id):
         rows.append([InlineKeyboardButton(
             text="🧱 Манекен (тест ударов)",
             callback_data=f"u:{owner_id}:dummy:open"
         )])
-    rows.append([InlineKeyboardButton(text="⬅ Назад", callback_data=f"u:{owner_id}:back")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-    # Показ «Манекена».
-    # Если хочешь оставить манекен только для привилегированных — оставь условие как ниже.
-    # Если для всех — просто убери весь if и добавляй кнопку всегда.
-    if viewer_id is not None and _is_privileged(viewer_id):
-        rows.append([InlineKeyboardButton(
-            text="🧱 Манекен (тест ударов)",
-            callback_data=f"u:{owner_id}:dummy:open"
-        )])
-
-    rows.append([InlineKeyboardButton(
-        text="⬅ Вернуться к панели",
-        callback_data=f"u:{owner_id}:back"
-    )])
-
+    rows.append([InlineKeyboardButton(text="⬅ К панели", callback_data=f"u:{owner_id}:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -4011,8 +4157,6 @@ def _pick_ring_slot(u: "UserState") -> str:
 SHIELD_NAMES = {SHIELD, GUARDIAN_TOWER_SHIELD, BONE_SHIELD, REFLECTION_SHIELD}
 
 # === PATCH 5: ADMIN INSPECT COMMANDS ==========================================
-from aiogram.filters import Command
-from aiogram.types import Message
 
 def setup_admin_inspect(router):
     def _parse_ago_minutes(s: str | None) -> int | None:
@@ -4092,7 +4236,7 @@ def setup_admin_inspect(router):
 
 
 
-def equip_from_inventory(u: "UserState", inv_idx: int, owner_id: int) -> Tuple[bool, str]:
+def equip_from_inventory(u: "UserState", inv_idx: int, owner_id: int) -> tuple[bool, str]:
     if inv_idx < 0 or inv_idx >= len(u.inventory):
         return False, "Нет такого слота в инвентаре"
     it = u.inventory[inv_idx]
@@ -4256,6 +4400,7 @@ def _migrate_all_states_wings_to_cloak_once() -> None:
     Фиксирует применение в таблице migrations.
     """
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         # таблица «какие миграции уже применены»
@@ -4449,11 +4594,13 @@ def resolve_target_slot_for_item(u: "UserState", item: "ItemState | str") -> str
         return free or "ring1"
     return _normalize_slot_key(slot)
 
-# обратная совместимость старых вызовов
 def _resolve_slot_legacy(item: "ItemState | str") -> str | None:
-    # без u можно только распознать тип и нормализовать (кольца уйдут в ring1)
-    dummy = UserState()  # пустышка: оба ring свободны
-    return resolve_target_slot_for_item(dummy, item)
+    """Обратная совместимость: без состояния пользователя.
+    Кольца → 'ring1', иначе — нормализованный слот из мапы."""
+    name = item.name if hasattr(item, "name") else str(item)
+    if _is_ring(name):
+        return "ring1"
+    return _normalize_slot_key(ITEM_TO_SLOT.get(name))
 
 
 # --- правила совместимости рук (двуруч/щит) ----------------------------------
@@ -4529,6 +4676,7 @@ def can_equip_in_slot(u: "UserState", item: "ItemState", slot: str | None) -> tu
 # --- надеть из инвентаря в слот ---------------------------------------------
 
 def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_id: int) -> tuple[bool, str]:
+    slot = _normalize_slot_key(_normalize_ring_slot_input(slot, u)) or slot
     if not (0 <= inv_idx < len(u.inventory)):
         return False, "Нет такого слота инвентаря"
 
@@ -4536,11 +4684,6 @@ def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_
     ok, reason = _can_equip_in_slot(u, new_item, slot, owner_id)
     if not ok:
         return False, reason
-
-    # базовые (двуруч/щит)
-    ok, msg = can_equip_in_slot(u, new_item, slot)
-    if not ok:
-        return False, msg
 
     old = u.equipment.get(slot)
     # если в слоте уже что-то есть — нужно место под старый предмет
@@ -4560,6 +4703,20 @@ def equip_from_inventory_to_slot(u: "UserState", inv_idx: int, slot: str, owner_
 
 # --- снять экипировку в инвентарь -------------------------------------------
 
+def _normalize_ring_slot_input(slot: str, u: "UserState" | None = None) -> str:
+    s = (slot or "").strip().lower()
+    if s in {"ring1", "ring2"}:
+        return s
+    if s in {"ring_left", "ring_l"}:
+        return "ring1"
+    if s in {"ring_right", "ring_r"}:
+        return "ring2"
+    if s == "ring":
+        # «любой» — выбираем первый свободный, иначе ring1; если u=None, сразу ring1
+        return (_first_free_ring_slot(u) if u is not None else None) or "ring1"
+    return s  # прочие — как есть
+
+
 def unequip_to_inventory(u: "UserState", slot: str) -> tuple[bool, str]:
     if not slot:
         return False, "Не указан слот"
@@ -4578,7 +4735,8 @@ def unequip_to_inventory(u: "UserState", slot: str) -> tuple[bool, str]:
 
 # --- надеть из руки в слот ---------------------------------------------------
 
-def equip_from_hand_to_slot(u: "UserState", slot: str, owner_id: int) -> Tuple[bool, str]:
+def equip_from_hand_to_slot(u: "UserState", slot: str, owner_id: int) -> tuple[bool, str]:
+    slot = _normalize_slot_key(_normalize_ring_slot_input(slot, u)) or slot
     if u.item is None:
         return False, "В руках нет предмета"
     if not u.item.alive:
@@ -4629,7 +4787,7 @@ def _candidate_items_for_slot(u: "UserState", slot: str, owner_id: int) -> tuple
 PICK_PAGE_SIZE = 6
 
 def kb_pick_for_slot(owner_id: int, u: "UserState", slot: str, page: int,
-                     inv_candidates: List[Tuple[int, ItemState]],
+                     inv_candidates: List[tuple[int, ItemState]],
                      hand_candidate: Optional[ItemState]) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
 
@@ -4698,6 +4856,15 @@ def panel_text(user_name: str, u: "UserState", *, best_text: Optional[str] = Non
 
 # ---------- router ----------
 router = Router()
+# регистрируем инспект-команды админа (/aeq, /ainv)
+try:
+    setup_admin_inspect(router)
+except Exception as _e:
+    # не фейлим загрузку всего бота, просто логируем
+    try:
+        logging.warning("setup_admin_inspect failed: %s", _e)
+    except Exception:
+        pass
 
 @router.message(CommandStart())
 @router.message(Command("start"))
@@ -4729,9 +4896,6 @@ async def cmd_setannounce_here(m: Message):
     await m.reply(f"Маршрут установлен: из {m.chat.id} → {where}")
 
 import statistics, random
-
-from aiogram.filters import Command
-from aiogram.types import Message
 
 @router.message(Command("dmg"))
 async def cmd_dmg_disabled(msg: Message):
@@ -4853,6 +5017,7 @@ async def cmd_profile(m: Message):
 async def cmd_toplvl(m: Message):
     # Глобальный топ по уровню
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -4879,7 +5044,7 @@ async def cmd_nick(m: Message):
     log_user_event(m.chat.id, m.from_user.id, m.from_user.full_name, "command", "/nick", m.text or "")
     parts = (m.text or "").split(maxsplit=1)
     if len(parts) < 2:
-        current = get_nickname(m.chat.id, m.from_user.id) or "(ещё не задан)"
+        current = get_nickname(m.from_user.id) or "(ещё не задан)"
         await m.reply(
             "Какой ник ставим?\n"
             "Формат: /nick твой_ник\n"
@@ -5026,11 +5191,6 @@ async def cmd_lucktop_all(m: Message):
 
 
 # --- /admin: показать и выдать админ-команды только админу в текущем чате ---
-from aiogram.filters import Command
-from aiogram.enums import ChatType
-from aiogram.types import (
-    Message, BotCommand, BotCommandScopeChatMember, BotCommandScopeChat
-)
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message):
@@ -5437,6 +5597,7 @@ async def cmd_grant_help(m: Message):
 # ---------- АДМИН: массовая выдача по чату ----------
 def _fetch_chat_user_ids(chat_id: int) -> list[int]:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT user_id FROM memberships WHERE chat_id=?", (chat_id,))
@@ -5448,6 +5609,7 @@ def _fetch_chat_user_ids(chat_id: int) -> list[int]:
 
 def _fetch_all_user_ids_global() -> list[int]:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT DISTINCT user_id FROM players_global")
@@ -5462,6 +5624,7 @@ def _fetch_latest_chat_for_user(user_id: int) -> Optional[int]:
     Если записей нет — None.
     """
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("""
@@ -5639,7 +5802,20 @@ async def cmd_grant_all(m: Message):
 
 
 
-def grant_to_user(chat_id: int, user_id: int, kind: str, name: str, amount: int) -> Tuple[bool, str]:
+def _ensure_iid_on_item(it: "ItemState") -> "ItemState":
+    """
+    Гарантирует наличие уникального it.iid для корректной работы обмена
+    и любых колбэков, адресующихся по iid.
+    """
+    try:
+        if not getattr(it, "iid", None):
+            it.iid = uuid.uuid4().hex
+    except Exception:
+        # не критично — просто оставим как есть
+        pass
+    return it
+
+def grant_to_user(chat_id: int, user_id: int, kind: str, name: str, amount: int) -> tuple[bool, str]:
     """
     kind: 'equip' → кладём предмет в инвентарь с уровнем = amount
           'stack' → увеличиваем счётчик стака на amount
@@ -5650,7 +5826,9 @@ def grant_to_user(chat_id: int, user_id: int, kind: str, name: str, amount: int)
         if len(u.inventory) >= u.inv_capacity:
             return False, "Инвентарь игрока полон"
         lvl = max(0, min(MAX_LEVEL, int(amount)))
-        u.inventory.append(ItemState(name=name, level=lvl, alive=True))
+        new_item = ItemState(name=name, level=lvl, alive=True)
+        _ensure_iid_on_item(new_item)
+        u.inventory.append(new_item)
         save_user_state(chat_id, user_id)
         label = name if _is_ring(name) else f"{name} +{lvl}"
         return True, f"Выдано: {label} (в инвентарь)"
@@ -5809,9 +5987,9 @@ TRADE_CB = "tr"   # уникальный префикс для обмена
 # а также константы GOLDEN_KEY, GOLDEN_CHEST, RING_SCROLL.
 
 import asyncio, time, re, sqlite3
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery
-from aiogram.filters import Command
-from aiogram import F
+import uuid, json, random
+from typing import List, Tuple, Optional, Dict
+
 
 MAX_TRADE_ITEMS = 6  # максимум «позиций» в оффере от одной стороны (слот руки, предмет из инвентаря, либо один тип стэка)
 
@@ -5862,10 +6040,10 @@ class Trade:
     # авто-отмена приглашения
     offer_deadline_ts: Optional[float] = None
 
-TRADES: Dict[Tuple[int, int], Trade] = {}
-TRADE_TIMEOUT_TASKS: Dict[Tuple[int, int], asyncio.Task] = {}
+TRADES: Dict[tuple[int, int], Trade] = {}
+TRADE_TIMEOUT_TASKS: Dict[tuple[int, int], asyncio.Task] = {}
 
-def _tkey(u1: int, u2: int) -> Tuple[int, int]:
+def _tkey(u1: int, u2: int) -> tuple[int, int]:
     return (u1, u2) if u1 <= u2 else (u2, u1)
 
 def _trade_for_user(uid: int) -> Optional[Trade]:
@@ -5874,9 +6052,9 @@ def _trade_for_user(uid: int) -> Optional[Trade]:
             return t
     return None
 
-TRADE_COMMIT_LOCKS: Dict[Tuple[int,int], asyncio.Lock] = {}
+TRADE_COMMIT_LOCKS: Dict[tuple[int,int], asyncio.Lock] = {}
 
-def _trade_lock(key: Tuple[int,int]) -> asyncio.Lock:
+def _trade_lock(key: tuple[int,int]) -> asyncio.Lock:
     if key not in TRADE_COMMIT_LOCKS:
         TRADE_COMMIT_LOCKS[key] = asyncio.Lock()
     return TRADE_COMMIT_LOCKS[key]
@@ -5916,7 +6094,7 @@ async def _pm_edit(uid: int, msg_id: Optional[int], text: str, *, reply_markup=N
             pass
     return msg_id
 
-def _panel_payload(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
+def _panel_payload(t: Trade, viewer_id: int) -> tuple[str, InlineKeyboardMarkup]:
     return _render_panel(t, viewer_id)
 
 async def _update_panel(uid: int, t: Trade, msg_id: Optional[int], *, create_missing: bool) -> Optional[int]:
@@ -6036,9 +6214,20 @@ def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
 
     for i in range(start, end):
         it = u.inventory[i]
+        # гарантируем iid для корректной адресации в callback
+        iid = getattr(it, "iid", None)
+        if not iid:
+            try:
+                it.iid = uuid.uuid4().hex
+                iid = it.iid
+            except Exception:
+                # крайний случай: используем индекс, чтобы не уронить UI
+                iid = f"idx-{i}"
+
         rows.append([
             InlineKeyboardButton(
-                text=item_label(it),                                                        callback_data=f"{TRADE_CB}:pick:toggle:inv:{it.iid}",
+                text=item_label(it),
+                callback_data=f"{TRADE_CB}:pick:toggle:inv:{iid}",
             )
         ])
 
@@ -6080,7 +6269,7 @@ def _kb_confirm() -> InlineKeyboardMarkup:
     ])
 
 # ---- рендер панели ----
-def _render_panel(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
+def _render_panel(t: Trade, viewer_id: int) -> tuple[str, InlineKeyboardMarkup]:
     chat_id = t.src_chat_id
     ua = load_user_state(chat_id, t.a_id)
     ub = load_user_state(chat_id, t.b_id)
@@ -6207,7 +6396,7 @@ def _render_panel(t: Trade, viewer_id: int) -> Tuple[str, InlineKeyboardMarkup]:
     return head + "Состояние неизвестно.", _kb_waiting()
 
 # ---- авто-таймаут оффера ----
-async def _offer_timeout_watcher(key: Tuple[int, int]):
+async def _offer_timeout_watcher(key: tuple[int, int]):
     try:
         await asyncio.sleep(60)
         t = TRADES.get(key)
@@ -6227,6 +6416,7 @@ def find_user_id_by_nick(nickname: str) -> Optional[int]:
     nickname = _normalize_nick_for_lookup(nickname)
     if not nickname: return None
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT user_id FROM players_global WHERE lower(nickname)=lower(?)", (nickname,))
@@ -6237,6 +6427,7 @@ def find_user_id_by_nick(nickname: str) -> Optional[int]:
 
 def migrate_assign_iids():
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         cur.execute("SELECT user_id, chat_id, data FROM states")
@@ -6334,7 +6525,7 @@ def equip_current_item(u: "UserState", owner_id: int) -> tuple[bool, str]:
         return False, "Этот предмет нельзя надеть"
 
     # Если это кольцо и оба слота заняты — сообщаем игроку
-    if slot in ("ring", "ring1", "ring2") and u.equipment.get(slot) is not None:
+    if slot in ("ring1", "ring2") and u.equipment.get(slot) is not None:
         # Попробуем найти другой свободный
         if _is_ring(item.name):
             alt = _first_free_ring_slot(u)
@@ -6370,6 +6561,7 @@ def equip_current_item(u: "UserState", owner_id: int) -> tuple[bool, str]:
 
 def ensure_membership_row(chat_id: int, user_id: int) -> None:
     con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
     try:
         cur = con.cursor()
         now = int(time.time())
@@ -6458,13 +6650,19 @@ async def cmd_trade_cancel(m: Message):
 @router.callback_query(F.data.startswith(f"{TRADE_CB}:"))
 async def trade_callbacks(cq: CallbackQuery):
     user_id = cq.from_user.id
+    _answered = False
+    async def _ack(txt="Ок", *, alert=False):
+        nonlocal _answered
+        if _answered: 
+            return
+        await _safe_answer_once(cq, txt, show_alert=alert)
+        _answered = True
     parts = cq.data.split(":")
     cmd = parts[1] if len(parts) >= 2 else ""
-
+    try:
     # Заглушка для некликабельных строк
     if cmd == "noop":
-        await safe_answer(cq, "—")
-        return
+            await _ack("—"); return
 
     # accept/decline (может прийти до наличия панелей)
     if cmd in ("accept", "decline"):
@@ -6483,20 +6681,20 @@ async def trade_callbacks(cq: CallbackQuery):
             t.phase = "cancel"
             await _update_both_panels(t, create_missing=False)
             TRADES.pop(key, None)
-            await safe_answer(cq, "Отклонено")
+            await _ack("Отклонено")
             return
 
         # accept -> переход к выбору A
         t.phase = "pick_a"
         t.selecting_user_id = t.a_id
         await _update_both_panels(t, create_missing=False)
-        await safe_answer(cq, "Принято")
+        await _ack(cq, "Принято")
         return
 
     # ниже — должен существовать t
     t = _trade_for_user(user_id)
     if not t:
-        await safe_answer(cq, "Сделки нет", show_alert=True); return
+        await ack(cq, "Сделки нет", show_alert=True); return
 
     key = _tkey(t.a_id, t.b_id)
 
@@ -6506,14 +6704,14 @@ async def trade_callbacks(cq: CallbackQuery):
         if task: task.cancel()
         t.phase = "cancel"
         await _update_both_panels(t, create_missing=False)
-        await safe_answer(cq, "Отменено")
+        await ack(cq, "Отменено")
         return
 
     # --- выбор ---
     if cmd == "pick":
         sub = parts[2] if len(parts) >= 3 else ""
         if t.phase not in ("pick_a", "pick_b") or t.selecting_user_id != user_id:
-            await safe_answer(cq, "Не время выбора", show_alert=True); return
+            await ack(cq, "Не время выбора", show_alert=True); return
 
         chat_id = t.src_chat_id
         u = load_user_state(chat_id, user_id)
@@ -6522,19 +6720,19 @@ async def trade_callbacks(cq: CallbackQuery):
         if sub == "inv":
             _set_ui_mode(t, user_id, "list")
             await _update_self_panel(t, user_id)
-            await safe_answer(cq, "Инвентарь")
+            await ack(cq, "Инвентарь")
             return
 
         if sub == "stacks":
             _set_ui_mode(t, user_id, "stacks")
             await _update_self_panel(t, user_id)
-            await safe_answer(cq, "Стэки")
+            await ack(cq, "Стэки")
             return
 
         if sub == "back":
             _set_ui_mode(t, user_id, "main")
             await _update_self_panel(t, user_id)
-            await safe_answer(cq, "Назад")
+            await ack(cq, "Назад")
             return
 
         if sub == "page":
@@ -6550,14 +6748,14 @@ async def trade_callbacks(cq: CallbackQuery):
                 page = max(0, page - 1)
             _set_page(t, user_id, page)
             await _update_self_panel(t, user_id)
-            await safe_answer(cq, "Страница")
+            await _ack(cq, "Страница")
             return
 
         if sub == "toggle":
             what = parts[3] if len(parts) >= 4 else ""
             if what == "hand":
                 if not (u.item and getattr(u.item, "alive", True)):
-                    await safe_answer(cq, "В руках нет предмета", show_alert=True); return
+                    await _ack(cq, "В руках нет предмета", show_alert=True); return
                 if ("hand", -1) in my_offers:
                     my_offers = [x for x in my_offers if x != ("hand", -1)]
                 else:
@@ -8216,6 +8414,7 @@ async def _purge_all_bot_commands(bot: Bot):
     # Дополнительно попытка зачистить точечные скоупы чатов (если раньше ставились локально)
     try:
         con = sqlite3.connect(DB_PATH)
+        con.execute("PRAGMA foreign_keys=ON")
         cur = con.cursor()
         chat_ids = set()
 
@@ -8244,7 +8443,105 @@ async def _purge_all_bot_commands(bot: Bot):
             pass
 
 
+import sqlite3, time
+
+# ── СХЕМА: уникальность nickname в players_global ─────────────────────────────
+def ensure_schema():
+    """
+    1) Гарантирует наличие таблицы players_global с нужными полями.
+    2) Создаёт уникальный индекс по nickname.
+    3) Если в базе уже есть дубликаты никнеймов, аккуратно разруливает их
+       (переименовывает, добавляя суффиксы) и повторяет создание индекса.
+    """
+    con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
+    try:
+        cur = con.cursor()
+
+        # 1) Базовая таблица (если где-то ещё создаётся — не страшно, IF NOT EXISTS)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS players_global(
+                user_id      INTEGER PRIMARY KEY,
+                nickname     TEXT NOT NULL,
+                created_ts   INTEGER NOT NULL,
+                last_seen_ts INTEGER NOT NULL
+            )
+        """)
+
+        # 2) Пытаемся создать уникальный индекс по nickname
+        try:
+            cur.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_players_global_nickname
+                ON players_global(nickname)
+            """)
+            con.commit()
+            return  # всё готово, выходим
+        except sqlite3.IntegrityError:
+            # дубликаты уже существуют — пойдём разруливать
+            pass
+
+        # 3) Разруливание существующих дубликатов никнеймов
+        # найдём все nickname с count>1
+        cur.execute("""
+            SELECT nickname
+            FROM players_global
+            GROUP BY nickname
+            HAVING COUNT(*) > 1
+        """)
+        dupes = [row[0] for row in cur.fetchall()]
+
+        now = int(time.time())
+
+        for nick in dupes:
+            # заберём все записи с этим ником, упорядочим так, чтобы «главный» остался без изменений
+            cur.execute("""
+                SELECT user_id, nickname, created_ts, last_seen_ts
+                FROM players_global
+                WHERE nickname=?
+                ORDER BY last_seen_ts DESC, created_ts DESC, user_id ASC
+            """, (nick,))
+            rows = cur.fetchall()
+
+            # первую оставляем как есть, остальные переименуем
+            # суффиксы подбираем, чтобы уложиться в NICK_MAX
+            keeper = True
+            suffix_counter = 1
+            for user_id, nickname, created_ts, last_seen_ts in rows:
+                if keeper:
+                    keeper = False
+                    continue
+                # подберём свободный вариант
+                while True:
+                    suffix = f"_{suffix_counter}"
+                    trial = (nickname[:max(1, NICK_MAX - len(suffix))] + suffix).strip("_")
+                    suffix_counter += 1
+                    # проверим, нет ли уже такого ника
+                    cur.execute("SELECT 1 FROM players_global WHERE nickname=?", (trial,))
+                    if cur.fetchone() is None:
+                        # применяем
+                        cur.execute(
+                            "UPDATE players_global SET nickname=?, last_seen_ts=? WHERE user_id=?",
+                            (trial, max(last_seen_ts, now), user_id)
+                        )
+                        break
+
+        con.commit()
+
+        # 4) Повторяем создание уникального индекса
+        cur.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_players_global_nickname
+            ON players_global(nickname)
+        """)
+        con.commit()
+
+    finally:
+        con.close()
+
+
 async def main():
+    # гарантируем схему и уникальность никнеймов ДО старта бота
+    ensure_schema()
+
     global BOT_SINGLETON
     init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -8254,7 +8551,6 @@ async def main():
     # 👉 убедимся, что это тот бот и токен валиден
     me = await bot.get_me()
     log.info("Bot online: @%s (id=%s)", me.username, me.id)
-
     # 👉 на polling НУЖНО отключить вебхук
     try:
         await bot.delete_webhook(drop_pending_updates=True)
@@ -8322,6 +8618,7 @@ async def main():
     # Дополнительно перекрываем возможные «пер-чат» скоупы, если они когда-то выставлялись
     try:
         con = sqlite3.connect(DB_PATH)
+        con.execute("PRAGMA foreign_keys=ON")
         cur = con.cursor()
         chat_ids = set()
 
