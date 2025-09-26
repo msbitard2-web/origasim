@@ -94,7 +94,11 @@ log.info("DB_PATH in use: %s", DB_PATH)
 
 def _ensure_db_dir():
     p = Path(DB_PATH).parent
-    p.mkdir(parents=True, exist_ok=True)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except PermissionError as e:
+        log.critical(f"Cannot create DB dir {p}: {e}")
+        raise
 
 def init_db():
     _ensure_db_dir()
@@ -220,7 +224,7 @@ def init_db():
                 else:
                     cur.execute("""
                         INSERT OR REPLACE INTO best_achievements_new(user_id, chat_id, item_name, level, ts)
-                        SELECT user_id, 0 AS chat_id, item_name, level, COALESCE(ts, strftime('%s','now'))
+                        SELECT user_id, 0 AS chat_id, item_name, level, COALESCE(ts, UNIXEPOCH('now'))  -- Исправить на UNIXEPOCH для совместимости
                         FROM best_achievements
                     """)
                 cur.execute("DROP TABLE best_achievements")
@@ -392,7 +396,8 @@ def _is_privileged(user_id: int) -> bool:
     """
     try:
         return bool(is_admin(user_id))
-    except Exception:
+    except Exception as e:
+        log.error(f"Error checking privileged for user {user_id}: {e}")
         return False
 
 
@@ -450,7 +455,9 @@ def get_announce_route(src_chat_id: int, *, fallback_topic_id: Optional[int] = N
 
 async def announce_to_game_chat(src_chat_id: int, text: str, *, src_topic_id: Optional[int] = None):
     if not globals().get("BOT_SINGLETON"):
+        log.error("BOT_SINGLETON is None, cannot announce")
         return
+    # ... остальной код ...
 
     # Куда «локально» публиковать (из БД), без переопределения HUB
     dst_chat_id, dst_topic_id = get_announce_route(src_chat_id, fallback_topic_id=src_topic_id)
@@ -980,7 +987,10 @@ def get_success_rate(item_name: str, next_level: int, mode: str) -> int:
         except Exception:
             pass
     # 2) фоллбэк — старые таблицы
-    return int(EQUIP_CONFIG.get(item_name, {}).get(mode, {}).get(int(next_level), 0))
+    rate = int(EQUIP_CONFIG.get(item_name, {}).get(mode, {}).get(int(next_level), 0))
+    if rate == 0:
+        log.warning(f"Zero rate for item {item_name}, level {next_level}, mode {mode}")
+    return rate
 
 def _item_ok_for_slot(item_name: str, slot: str) -> bool:
     if slot == SLOT_GEAR:
@@ -1085,37 +1095,36 @@ def _weapon_stats_for_legacy(name: str, level: int) -> Optional[Dict[str, object
         }
         dice, acc, crit = table_hk[level]
         return {"dice": dice, "acc": acc, "crit": crit}
-
+    log.warning(f"No legacy stats for {name}")
     return None
 
 def item_stats_lines(it, viewer_id: Optional[int] = None) -> list[str]:
-    """
-    Небольшой блок строк со статами предмета (для отображения).
-    Статы видны только привилегированным (админам/тестерам).
+    """Return human-readable stat lines for a weapon if viewer is privileged.
+    Safe against missing stats; never raises."
     """
     try:
+        # Only privileged viewers see raw stat lines
         if viewer_id is not None and not _is_privileged(viewer_id):
             return []
+
+        st = _weapon_stats_for(it.name, getattr(it, "level", 0))
+        if not st:
+            return []
+
+        dmg = _fmt_damage(st.get("dice"))
+        acc = int(st.get("acc", 0))
+        lines = [f"Урон: {dmg}", f"Точность: {acc}"]
+
+        if "crit" in st:
+            lines.append(f"Крит. шанс: {int(st['crit'])}%")
+
+        # Attack speed if available
+        if "aspd" in st:
+            lines.append(f"Скорость атаки: {int(st['aspd'])}")
+
+        return lines
     except Exception:
         return []
-
-    st = _weapon_stats_for(it.name, getattr(it, "level", 0))
-    if not st:
-        return []
-
-    dmg = _fmt_damage(st["dice"])
-    acc = int(st["acc"])
-    lines = [f"Урон: {dmg}", f"Точность: {acc}"]
-
-    if "crit" in st:
-        lines.append(f"Крит. шанс: {int(st['crit'])}%")
-
-    # ✅ Новое: скорость атаки (если задана)
-    if "aspd" in st:
-        lines.append(f"Скорость атаки: {int(st['aspd'])}")
-
-    return lines
-
 def roll_damage(dice: Dice) -> int:
     n, sides, bonus = dice
     return sum(random.randint(1, sides) for _ in range(n)) + bonus
@@ -3572,6 +3581,14 @@ def log_user_event(chat_id: int, user_id: int, user_name: str, kind: str, action
             }, ensure_ascii=False) + "\n")
     except Exception:
         logging.exception("write event log failed")
+    # ── Анти-залипание busy при навигации (gear/inv/choose/item/st/back) ──
+    try:
+        if getattr(u, "busy", False) and action in {"gear", "inv", "choose", "item", "st", "back"}:
+            u.busy = False
+            setattr(u, "_busy_since", 0.0)
+            save_user_state(chat_id, owner_id)
+    except Exception:
+        pass
 
 def fetch_user_activity(chat_id: int, user_id: int, limit: int = 50) -> List[Tuple]:
     """
@@ -3823,19 +3840,66 @@ async def safe_answer(cq: CallbackQuery, text: str, *, show_alert: bool = False)
             return
         raise
 
+# --- Безопасный ответ на callback и универсальная обёртка-хелпер ---
+
+from functools import wraps
+
 async def _safe_answer_once(cq: CallbackQuery, text: str = "Ок", *, show_alert: bool = False) -> None:
-    """
-    Отвечает на callback_query, игнорируя ситуации, когда уже отвечено
-    или запрос устарел. Никогда не бросает исключений наружу.
-    """
     try:
         await safe_answer(cq, text, show_alert=show_alert)
     except Exception:
         try:
-            # На всякий случай — прямой ответ Telegram API, если safe_answer недоступен
             await cq.answer(text=text, show_alert=show_alert)
         except Exception:
             pass
+
+
+# Рядом с импортами
+import traceback
+from aiogram.types import CallbackQuery
+
+def with_callback_ack(handler):
+    """
+    Декоратор для callback_query: гарантирует ACK и логирует любые падения.
+    Не прокидывает aiogram'овские **kwargs (dispatcher, event и т.п.) в хендлер.
+    """
+    async def wrapper(*args, **kwargs):
+        # Найдём объект CallbackQuery среди аргументов/kwargs
+        cq: CallbackQuery | None = None
+        for a in args:
+            if isinstance(a, CallbackQuery):
+                cq = a
+                break
+        if cq is None:
+            cq = kwargs.get("callback_query") or kwargs.get("event") or kwargs.get("cq")
+
+        try:
+            # Вызываем целевой обработчик ТОЛЬКО с cq
+            if cq is not None:
+                return await handler(cq)
+            else:
+                logging.error("with_callback_ack: CallbackQuery not found, args=%r, kwargs_keys=%r",
+                              args, list(kwargs.keys()))
+                return
+        except Exception:
+            # Подробный лог + данные кнопки
+            try:
+                data = getattr(cq, "data", None) if cq else None
+                logging.error("Callback error, data=%r\n%s", data, traceback.format_exc())
+            except Exception:
+                logging.error("Callback error (and logging failed):\n%s", traceback.format_exc())
+            raise
+        finally:
+            # Страховочный ACK (чтобы не висели «часики»)
+            try:
+                if cq is not None:
+                    await _safe_answer_once(cq, "Ок")
+            except Exception:
+                # даже ACK не должен валить поток
+                pass
+    return wrapper
+
+
 
 # ---------- UI ----------
 def fmt_state(u: "UserState") -> str:
@@ -4123,23 +4187,62 @@ def kb_broken(owner_id: int, u: "UserState") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def kb_equipment(owner_id: int, u: "UserState", viewer_id: int | None = None) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text="Оружие",     callback_data=f"u:{owner_id}:gear:choose:weapon:0"),
-         InlineKeyboardButton(text="Снаряжение", callback_data=f"u:{owner_id}:gear:choose:gear:0")],
-        [InlineKeyboardButton(text="Доспех",     callback_data=f"u:{owner_id}:gear:choose:armor:0"),
-         InlineKeyboardButton(text="Шлем",       callback_data=f"u:{owner_id}:gear:choose:helmet:0")],
-        [InlineKeyboardButton(text="Перчатки",   callback_data=f"u:{owner_id}:gear:choose:gloves:0"),
-         InlineKeyboardButton(text="Сапоги",     callback_data=f"u:{owner_id}:gear:choose:boots:0")],
-        [InlineKeyboardButton(text="Плащ",       callback_data=f"u:{owner_id}:gear:choose:cloak:0")],
-        [InlineKeyboardButton(text="Кольцо 1",   callback_data=f"u:{owner_id}:gear:choose:ring1:0"),
-         InlineKeyboardButton(text="Кольцо 2",   callback_data=f"u:{owner_id}:gear:choose:ring2:0")],
+    """
+    Показывает предметы по слотам и даёт:
+      • «⬆ Улучшить этот» — переносит предмет из слота в руку (u:{id}:up:choose:{slot})
+      • «↘ Снять в инвентарь» — стандартный unequip
+      • «Выбрать другой…» — открыть выбор предмета для этого слота (как было)
+    Внизу остаются переходы к старым экранам и «Назад».
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+
+    # Подставь порядок/набор слотов под свой проект
+    slots_order = [
+        "weapon", "gear", "armor", "helmet", "gloves", "boots", "cloak",
+        "ring1", "ring2",
     ]
+
+    def _slot_title(s: str) -> str:
+        try:
+            return slot_display_name(s)
+        except Exception:
+            return s
+
+    # Блок по каждому слоту
+    for slot in slots_order:
+        it = (u.equipment or {}).get(slot)
+        title = _slot_title(slot)
+
+        label = f"{title}: {item_label(it)}" if it else f"{title}: —"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"u:{owner_id}:gear:noop")])
+
+        if it:
+            # Кнопка «улучшить этот» → перенос слота в руку
+            rows.append([InlineKeyboardButton(
+                text="⬆ Улучшить этот",
+                callback_data=f"u:{owner_id}:up:choose:{slot}"
+            )])
+            # Снять в инвентарь
+            rows.append([InlineKeyboardButton(
+                text="↘ Снять в инвентарь",
+                callback_data=f"u:{owner_id}:gear:unequip:{slot}"
+            )])
+        # Выбрать другой предмет для слота (как раньше)
+        rows.append([InlineKeyboardButton(
+            text="Выбрать другой…",
+            callback_data=f"u:{owner_id}:gear:choose:{slot}:0"
+        )])
+
+    # Сервисные/доп. кнопки (оставил как у тебя)
     if viewer_id is not None and _is_privileged(viewer_id):
         rows.append([InlineKeyboardButton(
             text="🧱 Манекен (тест ударов)",
             callback_data=f"u:{owner_id}:dummy:open"
         )])
+
+    # Переходы/навигация (оставил твою сетку разделов, если она нужна — добавь отдельным сообщением)
     rows.append([InlineKeyboardButton(text="⬅ К панели", callback_data=f"u:{owner_id}:back")])
+
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -6214,16 +6317,13 @@ def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
 
     for i in range(start, end):
         it = u.inventory[i]
-        # гарантируем iid для корректной адресации в callback
         iid = getattr(it, "iid", None)
         if not iid:
             try:
                 it.iid = uuid.uuid4().hex
                 iid = it.iid
             except Exception:
-                # крайний случай: используем индекс, чтобы не уронить UI
                 iid = f"idx-{i}"
-
         rows.append([
             InlineKeyboardButton(
                 text=item_label(it),
@@ -6233,27 +6333,17 @@ def _kb_pick_list_from_state(u: "UserState", page: int) -> InlineKeyboardMarkup:
 
     nav: List[InlineKeyboardButton] = []
     if page > 0:
-        nav.append(
-            InlineKeyboardButton(
-                text=f"« Назад ({page})",
-                callback_data=f"{TRADE_CB}:pick:page:-1",
-            )
-        )
+        nav.append(InlineKeyboardButton(text=f"« Назад ({page})", callback_data=f"{TRADE_CB}:pick:page:-1"))
     if end < total:
         total_pages = (total - 1) // PAGE + 1
-        nav.append(
-            InlineKeyboardButton(
-                text=f"Вперёд » ({total_pages})",
-                callback_data=f"{TRADE_CB}:pick:page:+1",
-            )
-        )
+        nav.append(InlineKeyboardButton(text=f"Вперёд » ({total_pages})", callback_data=f"{TRADE_CB}:pick:page:+1"))
     if nav:
         rows.append(nav)
 
-    rows.append(
-        [InlineKeyboardButton(text="⬅ Закрыть инвентарь", callback_data=f"{TRADE_CB}:pick:back")]
-    )
+    rows.append([InlineKeyboardButton(text="⬅ Закрыть инвентарь", callback_data=f"{TRADE_CB}:pick:back")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 
 
 def _kb_waiting() -> InlineKeyboardMarkup:
@@ -6646,33 +6736,25 @@ async def cmd_trade_cancel(m: Message):
     await _update_both_panels(t)
     await m.reply("Сделка отменена.")
 
-# ---- колбэки ----
 @router.callback_query(F.data.startswith(f"{TRADE_CB}:"))
-async def trade_callbacks(cq: CallbackQuery):
+@with_callback_ack
+async def trade_callbacks(cq: CallbackQuery, **kwargs):
     user_id = cq.from_user.id
-    _answered = False
-    async def _ack(txt="Ок", *, alert=False):
-        nonlocal _answered
-        if _answered: 
-            return
-        await _safe_answer_once(cq, txt, show_alert=alert)
-        _answered = True
     parts = cq.data.split(":")
     cmd = parts[1] if len(parts) >= 2 else ""
-    try:
-    # Заглушка для некликабельных строк
-    if cmd == "noop":
-            await _ack("—"); return
 
-    # accept/decline (может прийти до наличия панелей)
+    if cmd == "noop":
+        await _safe_answer_once(cq, "—")
+        return
+
     if cmd in ("accept", "decline"):
         if len(parts) < 3:
-            await safe_answer(cq, "Нет данных", show_alert=True); return
+            await _safe_answer_once(cq, "Нет данных", show_alert=True); return
         initiator_id = int(parts[2])
         key = _tkey(initiator_id, user_id)
         t = TRADES.get(key)
         if not t or t.phase != "offer" or t.b_id != user_id:
-            await safe_answer(cq, "Сделка не найдена или устарела", show_alert=True); return
+            await _safe_answer_once(cq, "Сделка не найдена или устарела", show_alert=True); return
 
         task = TRADE_TIMEOUT_TASKS.pop(key, None)
         if task: task.cancel()
@@ -6681,20 +6763,18 @@ async def trade_callbacks(cq: CallbackQuery):
             t.phase = "cancel"
             await _update_both_panels(t, create_missing=False)
             TRADES.pop(key, None)
-            await _ack("Отклонено")
+            await _safe_answer_once(cq, "Отклонено")
             return
 
-        # accept -> переход к выбору A
         t.phase = "pick_a"
         t.selecting_user_id = t.a_id
         await _update_both_panels(t, create_missing=False)
-        await _ack(cq, "Принято")
+        await _safe_answer_once(cq, "Принято")
         return
 
-    # ниже — должен существовать t
     t = _trade_for_user(user_id)
     if not t:
-        await ack(cq, "Сделки нет", show_alert=True); return
+        await _safe_answer_once(cq, "Сделки нет", show_alert=True); return
 
     key = _tkey(t.a_id, t.b_id)
 
@@ -6704,14 +6784,13 @@ async def trade_callbacks(cq: CallbackQuery):
         if task: task.cancel()
         t.phase = "cancel"
         await _update_both_panels(t, create_missing=False)
-        await ack(cq, "Отменено")
+        await _safe_answer_once(cq, "Отменено")
         return
 
-    # --- выбор ---
     if cmd == "pick":
         sub = parts[2] if len(parts) >= 3 else ""
         if t.phase not in ("pick_a", "pick_b") or t.selecting_user_id != user_id:
-            await ack(cq, "Не время выбора", show_alert=True); return
+            await _safe_answer_once(cq, "Не время выбора", show_alert=True); return
 
         chat_id = t.src_chat_id
         u = load_user_state(chat_id, user_id)
@@ -6720,84 +6799,71 @@ async def trade_callbacks(cq: CallbackQuery):
         if sub == "inv":
             _set_ui_mode(t, user_id, "list")
             await _update_self_panel(t, user_id)
-            await ack(cq, "Инвентарь")
-            return
+            await _safe_answer_once(cq, "Инвентарь"); return
 
         if sub == "stacks":
             _set_ui_mode(t, user_id, "stacks")
             await _update_self_panel(t, user_id)
-            await ack(cq, "Стэки")
-            return
+            await _safe_answer_once(cq, "Стэки"); return
 
         if sub == "back":
             _set_ui_mode(t, user_id, "main")
             await _update_self_panel(t, user_id)
-            await ack(cq, "Назад")
-            return
+            await _safe_answer_once(cq, "Назад"); return
 
         if sub == "page":
             if len(parts) < 4:
-                await safe_answer(cq, "Нет данных", show_alert=True); return
+                await _safe_answer_once(cq, "Нет данных", show_alert=True); return
             direction = parts[3]
             page = _get_page(t, user_id)
             total = len(u.inventory)
             max_page = max(0, (total - 1) // 10)
-            if direction == "+1":
-                page = min(max_page, page + 1)
-            elif direction == "-1":
-                page = max(0, page - 1)
+            if direction == "+1": page = min(max_page, page + 1)
+            elif direction == "-1": page = max(0, page - 1)
             _set_page(t, user_id, page)
             await _update_self_panel(t, user_id)
-            await _ack(cq, "Страница")
-            return
+            await _safe_answer_once(cq, "Страница"); return
 
         if sub == "toggle":
             what = parts[3] if len(parts) >= 4 else ""
             if what == "hand":
                 if not (u.item and getattr(u.item, "alive", True)):
-                    await _ack(cq, "В руках нет предмета", show_alert=True); return
+                    await _safe_answer_once(cq, "В руках нет предмета", show_alert=True); return
                 if ("hand", -1) in my_offers:
                     my_offers = [x for x in my_offers if x != ("hand", -1)]
                 else:
                     if len(my_offers) >= MAX_TRADE_ITEMS:
-                        await safe_answer(cq, f"Максимум {MAX_TRADE_ITEMS} предметов", show_alert=True); return
+                        await _safe_answer_once(cq, f"Максимум {MAX_TRADE_ITEMS} предметов", show_alert=True); return
                     my_offers.append(("hand", -1))
                 _set_offers_for(t, user_id, my_offers)
                 await _update_self_panel(t, user_id)
-                await safe_answer(cq, "Готово")
-                return
+                await _safe_answer_once(cq, "Готово"); return
 
             if what == "inv":
                 if len(parts) < 5:
-                    await safe_answer(cq, "Нет индекса", show_alert=True); return
+                    await _safe_answer_once(cq, "Нет индекса", show_alert=True); return
                 iid = parts[4]
                 if not get_item_by_iid(u, iid):
-                    await safe_answer(cq, "Предмет не найден (возможно, перемещён/удалён)", show_alert=True); return
+                    await _safe_answer_once(cq, "Предмет не найден (возможно, перемещён/удалён)", show_alert=True); return
                 key_tuple = ("inv", iid)
                 if key_tuple in my_offers:
                     my_offers = [x for x in my_offers if x != key_tuple]
                 else:
                     if len(my_offers) >= MAX_TRADE_ITEMS:
-                        await safe_answer(cq, f"Максимум {MAX_TRADE_ITEMS} предметов", show_alert=True); return
+                        await _safe_answer_once(cq, f"Максимум {MAX_TRADE_ITEMS} предметов", show_alert=True); return
                     my_offers.append(key_tuple)
                 _set_offers_for(t, user_id, my_offers)
                 await _update_self_panel(t, user_id)
-                await safe_answer(cq, "Готово")
-                return
+                await _safe_answer_once(cq, "Готово"); return
 
         if sub == "stack":
-            # {TRADE_CB}:pick:stack:{name}:+1|+5|-1|-5|0
             if len(parts) < 5:
-                await safe_answer(cq, "Нет данных", show_alert=True); return
-            name = parts[3]
-            delta = parts[4]
+                await _safe_answer_once(cq, "Нет данных", show_alert=True); return
+            name = parts[3]; delta = parts[4]
             if name not in STACK_NAMES:
-                await safe_answer(cq, "Неизвестный стэк", show_alert=True); return
-
+                await _safe_answer_once(cq, "Неизвестный стэк", show_alert=True); return
             have = int(u.stacks.get(name, 0))
-            # найти текущую запись
-            cur = 0
-            pos = -1
+            cur = 0; pos = -1
             for i, off in enumerate(my_offers):
                 if isinstance(off, tuple) and len(off) == 3 and off[0] == "stack" and off[1] == name:
                     cur = int(off[2]); pos = i; break
@@ -6805,7 +6871,6 @@ async def trade_callbacks(cq: CallbackQuery):
             def set_qty(q: int):
                 nonlocal my_offers, pos, cur
                 q = max(0, min(have, q))
-                # если новой записью добавляем ещё одну позицию — проверим лимит
                 if cur == 0 and q > 0 and len(my_offers) >= MAX_TRADE_ITEMS:
                     raise ValueError(f"Максимум {MAX_TRADE_ITEMS} предметов")
                 if q == 0:
@@ -6813,71 +6878,55 @@ async def trade_callbacks(cq: CallbackQuery):
                         my_offers = my_offers[:pos] + my_offers[pos+1:]
                 else:
                     entry = ("stack", name, q)
-                    if pos == -1:
-                        my_offers.append(entry)
-                    else:
-                        my_offers[pos] = entry
+                    if pos == -1: my_offers.append(entry)
+                    else: my_offers[pos] = entry
                 _set_offers_for(t, user_id, my_offers)
 
             try:
-                if delta == "0":
-                    set_qty(0)
-                elif delta == "+1":
-                    set_qty(cur + 1)
-                elif delta == "+5":
-                    set_qty(cur + 5)
-                elif delta == "-1":
-                    set_qty(cur - 1)
-                elif delta == "-5":
-                    set_qty(cur - 5)
+                if delta == "0":   set_qty(0)
+                elif delta == "+1": set_qty(cur + 1)
+                elif delta == "+5": set_qty(cur + 5)
+                elif delta == "-1": set_qty(cur - 1)
+                elif delta == "-5": set_qty(cur - 5)
                 else:
-                    await safe_answer(cq, "Неверное действие", show_alert=True); return
+                    await _safe_answer_once(cq, "Неверное действие", show_alert=True); return
             except ValueError as e:
-                await safe_answer(cq, str(e), show_alert=True); return
+                await _safe_answer_once(cq, str(e), show_alert=True); return
 
             _set_ui_mode(t, user_id, "stacks")
             await _update_self_panel(t, user_id)
-            await safe_answer(cq, "Готово")
-            return
+            await _safe_answer_once(cq, "Готово"); return
 
         if sub == "clear":
             _set_offers_for(t, user_id, [])
             await _update_self_panel(t, user_id)
-            await safe_answer(cq, "Выбор очищен")
-            return
+            await _safe_answer_once(cq, "Выбор очищен"); return
 
         if sub == "next":
-            # завершить свой выбор
             if user_id == t.a_id and t.phase == "pick_a":
                 t.phase = "pick_b"; t.selecting_user_id = t.b_id
                 _set_ui_mode(t, t.b_id, "main")
                 await _update_both_panels(t, create_missing=False)
-                await safe_answer(cq, "Ход передан")
-                return
+                await _safe_answer_once(cq, "Ход передан"); return
             if user_id == t.b_id and t.phase == "pick_b":
                 t.phase = "confirm"; t.selecting_user_id = None
                 await _update_both_panels(t, create_missing=False)
-                await safe_answer(cq, "К подтверждению")
-                return
+                await _safe_answer_once(cq, "К подтверждению"); return
 
-        await safe_answer(cq, "Неизвестное действие", show_alert=True)
+        await _safe_answer_once(cq, "Неизвестное действие", show_alert=True)
         return
 
     if cmd == "confirm":
         if t.phase != "confirm":
-            await safe_answer(cq, "Ещё не время подтверждения", show_alert=True); return
-        if user_id == t.a_id:
-            t.a_confirmed = True
-        elif user_id == t.b_id:
-            t.b_confirmed = True
+            await _safe_answer_once(cq, "Ещё не время подтверждения", show_alert=True); return
+        if user_id == t.a_id: t.a_confirmed = True
+        elif user_id == t.b_id: t.b_confirmed = True
         else:
-            await safe_answer(cq, "Не ваша сделка", show_alert=True); return
+            await _safe_answer_once(cq, "Не ваша сделка", show_alert=True); return
 
-        # подтверждение — обновляем только свою панель
         await _update_self_panel(t, user_id)
-        await safe_answer(cq, "Готово")
+        await _safe_answer_once(cq, "Готово")
 
-        # ✅ ОБА подтвердили → коммит сделки
         if t.a_confirmed and t.b_confirmed:
             async with _trade_lock(key):
                 t2 = TRADES.get(key)
@@ -6888,7 +6937,6 @@ async def trade_callbacks(cq: CallbackQuery):
                 ua = load_user_state(chat_id, t2.a_id)
                 ub = load_user_state(chat_id, t2.b_id)
 
-                # Helpers (unchanged), but use t2 instead of t
                 def _take_many(u: "UserState", offers: List[Tuple]) -> List["ItemState"]:
                     hand = any(isinstance(o, tuple) and len(o) == 2 and o[0] == "hand" for o in offers)
                     inv_iids = [o[1] for o in offers if isinstance(o, tuple) and len(o) == 2 and o[0] == "inv"]
@@ -6910,13 +6958,11 @@ async def trade_callbacks(cq: CallbackQuery):
                                 res[name] = res.get(name, 0) + qty
                     return res
 
-                # Re-compute from current offers
                 a_items = _take_many(ua, t2.a_offers)
                 b_items = _take_many(ub, t2.b_offers)
                 a_stacks = _take_stacks(ua, t2.a_offers)
                 b_stacks = _take_stacks(ub, t2.b_offers)
 
-                # Validate stacks
                 for name, qty in a_stacks.items():
                     if int(ua.stacks.get(name, 0)) < qty:
                         t2.phase = "cancel"
@@ -6930,25 +6976,18 @@ async def trade_callbacks(cq: CallbackQuery):
                         TRADES.pop(key, None); TRADE_TIMEOUT_TASKS.pop(key, None); TRADE_COMMIT_LOCKS.pop(key, None)
                         return
 
-                # Deduct stacks from givers
                 for name, qty in a_stacks.items():
                     ua.stacks[name] = int(ua.stacks.get(name, 0)) - qty
                 for name, qty in b_stacks.items():
                     ub.stacks[name] = int(ub.stacks.get(name, 0)) - qty
 
-                # Capacity checks (items only)
                 if len(ub.inventory) + len(a_items) > ub.inv_capacity:
-                    # rollback A items & stacks
                     for it in reversed(a_items):
-                        if len(ua.inventory) < ua.inv_capacity:
-                            ua.inventory.append(it)
-                        elif ua.item is None and getattr(it, "alive", True):
-                            ua.item = it
-                        else:
-                            ua.inventory.append(it)
+                        if len(ua.inventory) < ua.inv_capacity: ua.inventory.append(it)
+                        elif ua.item is None and getattr(it, "alive", True): ua.item = it
+                        else: ua.inventory.append(it)
                     for name, qty in a_stacks.items():
                         ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
-
                     t2.phase = "cancel"
                     await _update_both_panels(t2, create_missing=False)
                     TRADES.pop(key, None); TRADE_TIMEOUT_TASKS.pop(key, None); TRADE_COMMIT_LOCKS.pop(key, None)
@@ -6956,32 +6995,22 @@ async def trade_callbacks(cq: CallbackQuery):
                     return
 
                 if len(ua.inventory) + len(b_items) > ua.inv_capacity:
-                    # rollback B items & stacks
                     for it in reversed(b_items):
-                        if len(ub.inventory) < ub.inv_capacity:
-                            ub.inventory.append(it)
-                        elif ub.item is None and getattr(it, "alive", True):
-                            ub.item = it
-                        else:
-                            ub.inventory.append(it)
+                        if len(ub.inventory) < ub.inv_capacity: ub.inventory.append(it)
+                        elif ub.item is None and getattr(it, "alive", True): ub.item = it
+                        else: ub.inventory.append(it)
                     for name, qty in b_stacks.items():
                         ub.stacks[name] = int(ub.stacks.get(name, 0)) + qty
-
                     t2.phase = "cancel"
                     await _update_both_panels(t2, create_missing=False)
                     TRADES.pop(key, None); TRADE_TIMEOUT_TASKS.pop(key, None); TRADE_COMMIT_LOCKS.pop(key, None)
                     save_user_state(chat_id, t2.a_id); save_user_state(chat_id, t2.b_id)
                     return
 
-                # Commit: grant items/stacks
-                for it in b_items:
-                    ua.inventory.append(it)
-                for it in a_items:
-                    ub.inventory.append(it)
-                for name, qty in b_stacks.items():
-                    ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
-                for name, qty in a_stacks.items():
-                    ub.stacks[name] = int(ub.stacks.get(name, 0)) + qty
+                for it in b_items: ua.inventory.append(it)
+                for it in a_items: ub.inventory.append(it)
+                for name, qty in b_stacks.items(): ua.stacks[name] = int(ua.stacks.get(name, 0)) + qty
+                for name, qty in a_stacks.items(): ub.stacks[name] = int(ub.stacks.get(name, 0)) + qty
 
                 save_user_state(chat_id, t2.a_id); save_user_state(chat_id, t2.b_id)
 
@@ -6993,9 +7022,6 @@ async def trade_callbacks(cq: CallbackQuery):
                 TRADE_COMMIT_LOCKS.pop(key, None)
                 return
 
-    await safe_answer(cq, "Ок")
-
-# ======================== /ОБМЕН ПРЕДМЕТАМИ (v4.1) ========================
 
 # ---------- callbacks ----------
 # пример: хендлер нажатия кнопки «создать предмет»
@@ -7030,11 +7056,19 @@ def _can_recreate_template(name: str) -> bool:
         return False
 
 @router.callback_query(F.data.startswith("u:"))
+@with_callback_ack
 async def callbacks(cq: CallbackQuery):
-    item_name = None
+    logging.info(
+        "CB start: chat=%s user=%s(%s) msg_id=%s data=%r",
+        getattr(cq.message.chat, "id", None),
+        getattr(cq.from_user, "full_name", None),
+        getattr(cq.from_user, "id", None),
+        getattr(cq.message, "message_id", None),
+        cq.data,
+    )
     parts = cq.data.split(":")
     if len(parts) < 3 or parts[0] != "u":
-        await safe_answer(cq, "Непонятная кнопка", show_alert=True)
+        await _safe_answer_once(cq, "Непонятная кнопка", show_alert=True)
         return
 
     owner_id = int(parts[1])
@@ -7049,67 +7083,90 @@ async def callbacks(cq: CallbackQuery):
     u = load_user_state(chat_id, owner_id)
 
     if user_id != owner_id:
-        await safe_answer(cq, "Это не твоя панель", show_alert=True)
+        await _safe_answer_once(cq, "Это не твоя панель", show_alert=True)
         return
 
-    # ---- WATCHDOG для зависшего busy ---------------------------------
+    # WATCHDOG busy
     try:
         now = time.time()
         busy_since = float(getattr(u, "_busy_since", 0.0) or 0.0)
-
-        # если busy включён, но ещё не помечен — помечаем старт
         if getattr(u, "busy", False) and busy_since <= 0.0:
-            try:
-                setattr(u, "_busy_since", now)
-            except Exception:
-                pass
-
-        # если busy висит слишком долго — снимаем и сохраняем
+            setattr(u, "_busy_since", now)
         if getattr(u, "busy", False) and busy_since > 0.0 and (now - busy_since) > 12.0:
             u.busy = False
-            try:
-                setattr(u, "_busy_since", 0.0)
-            except Exception:
-                pass
-            try:
-                save_user_state(chat_id, owner_id)
-            except Exception:
-                pass
+            setattr(u, "_busy_since", 0.0)
+            save_user_state(chat_id, owner_id)
     except Exception:
-        # никаких падений из-за сторожка
         pass
 
-    # логируем только валидные действия владельца
     log_user_event(chat_id, user_id, name, "callback", action, cq.data)
 
-    # Антиспам-кулдаун: НЕ блокируем 'back', 'st' и 'getnew'
-    if not _cooldown_ok(chat_id, user_id) and action not in ("back", "st", "getnew"):
-        await safe_answer(cq, "Слишком часто, подожди мгновение…")
+    # ──────────────── НОВЫЕ ГАРДЫ: антиспам / busy / trade ────────────────
+    def _is(act: str, names: set[str]) -> bool:
+        return act in names
+
+    # Что не должно резаться кулдауном
+    COOLDOWN_BYPASS: set[str] = {
+    "back",
+    "st",
+    "getnew",
+    "up",
+    "ringup",
+    "del",
+    "delete",
+    "item",
+    "inv",
+    "chest",
+    "choose",
+    "gear",
+    "crcat",
+    "crlist",
+    "cr",
+}
+    if not _cooldown_ok(chat_id, user_id) and not _is(action, COOLDOWN_BYPASS):
+        await _safe_answer_once(cq, "Слишком часто, подожди мгновение…")
         return
 
-    SAFE_WHEN_BUSY = ("busy", "st", "back", "getnew", "getnewtmpl", "gear", "dummy")
-    if u.busy and action not in SAFE_WHEN_BUSY:
-        await safe_answer(cq, "Подождите, идёт обработка…")
+    # Что разрешаем даже при u.busy (чтобы не «немел» UI)
+    SAFE_WHEN_BUSY: set[str] = {
+    "busy",
+    "st",
+    "back",
+    "getnew",
+    "getnewtmpl",
+    "gear",
+    "dummy",
+    "up",
+    "ringup",
+    "item",
+    "inv",
+    "chest",
+    "choose",
+    "del",
+    "delete",
+    "crcat",
+    "crlist",
+    "cr",
+}
+    if getattr(u, "busy", False) and action not in SAFE_WHEN_BUSY:
+        await _safe_answer_once(cq, "Подождите, идёт обработка…")
         return
     if action == "busy":
-        await safe_answer(cq, "Подождите, идёт обработка…")
+        await _safe_answer_once(cq, "Подождите, идёт обработка…")
         return
 
-    # 🔒 Глобальный гард на время чужого хода в активной сделке
+    # Во время ЧУЖОГО хода в трейде — блокируем только «опасные» действия
     try:
         if is_user_locked_by_trade(user_id):
-            SAFE_ACTIONS = {"st", "back", "busy", "getnew", "getnewtmpl", "dummy"}
-            SAFE_ACTION_MODES = {
-                ("gear", None),
-                ("gear", "open"),
-                ("gear", "noop"),
-                ("gear", "choose"),
+            SAFE_ACTIONS = {
+                "st", "back", "busy", "getnew", "getnewtmpl", "dummy",
+                "gear", "choose", "item", "inv", "chest"
             }
-            MUTATING_PREFIXES = {"gear:use", "gear:unequip", "inv:take", "inv:drop"}
-            action_mode_pair = (action, mode)
-            action_prefix = f"{action}:{mode}" if mode is not None else action
+            SAFE_ACTION_MODES = {
+                ("gear", None), ("gear", "open"), ("gear", "noop"), ("gear", "choose"),
+            }
             if (action not in SAFE_ACTIONS) and ((action, mode) not in SAFE_ACTION_MODES):
-                await safe_answer(
+                await _safe_answer_once(
                     cq,
                     "Сейчас идёт обмен: предметы выбирает другой игрок. Подождите завершения его хода.",
                     show_alert=True
@@ -7117,16 +7174,19 @@ async def callbacks(cq: CallbackQuery):
                 return
     except Exception:
         pass
+    # ──────────────── /НОВЫЕ ГАРДЫ ────────────────
 
-    # --- ОТКРЫТЬ выбор для пустого слота ---
+    # --- ОТКРЫТЬ выбор для слота (gear:choose/replace) ---
     m = re.match(r"^u:(\d+):gear:(?:choose|replace):([a-z0-9_]+):(\d+)$", cq.data)
     if m:
         owner_id = int(m.group(1))
         slot = m.group(2)
         page = int(m.group(3)) if m.group(3) is not None else 0
 
+        logging.info("CB match: gear:choose slot=%s page=%s", slot, page)
+
         if cq.from_user.id != owner_id:
-            await safe_answer(cq, "Эта панель не твоя")
+            await _safe_answer_once(cq, "Эта панель не твоя", show_alert=True)
             return
 
         chat_id = cq.message.chat.id
@@ -7137,12 +7197,11 @@ async def callbacks(cq: CallbackQuery):
         await schedule_edit(
             cq.message,
             text=text,
-            reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate)
+            reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate),
         )
-        await safe_answer(cq, "Ок")
-        return
 
-# ... внутри callbacks(), после проверок owner_id / cooldown / busy:
+        await _safe_answer_once(cq, "Ок")
+        return
 
     # --- НАДЕТЬ из инвентаря в конкретный слот ---
     m = re.match(r"^u:(\d+):gear:use:([a-z0-9_]+):inv:(\d+):(\d+)$", cq.data)
@@ -7150,8 +7209,9 @@ async def callbacks(cq: CallbackQuery):
         owner_id = int(m.group(1)); slot = m.group(2)
         inv_idx = int(m.group(3)); page = int(m.group(4))
         if cq.from_user.id != owner_id:
-            await safe_answer(cq, "Эта панель не твоя")
+            await _safe_answer_once(cq, "Эта панель не твоя", show_alert=True)
             return
+
         chat_id = cq.message.chat.id
         u = load_user_state(chat_id, owner_id)
 
@@ -7160,16 +7220,16 @@ async def callbacks(cq: CallbackQuery):
             save_user_state(chat_id, owner_id)
             text = "Экипировка:\n" + _equipment_summary(u, viewer_id=owner_id)
             await schedule_edit(cq.message, text=text, reply_markup=kb_equipment(owner_id, u))
-            await safe_answer(cq, msg)
+            await _safe_answer_once(cq, msg)
         else:
             inv_candidates, hand_candidate = _candidate_items_for_slot(u, slot, owner_id)
             text = f"Выбери предмет для слота «{slot_display_name(slot)}»:"
             await schedule_edit(
                 cq.message,
                 text=text,
-                reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate)
+                reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate),
             )
-            await safe_answer(cq, "Не получилось", show_alert=True)
+            await _safe_answer_once(cq, "Не получилось", show_alert=True)
         return
 
     # --- НАДЕТЬ «с руки» в конкретный слот ---
@@ -7177,8 +7237,9 @@ async def callbacks(cq: CallbackQuery):
     if m:
         owner_id = int(m.group(1)); slot = m.group(2); page = int(m.group(3))
         if cq.from_user.id != owner_id:
-            await safe_answer(cq, "Эта панель не твоя")
+            await _safe_answer_once(cq, "Эта панель не твоя", show_alert=True)
             return
+
         chat_id = cq.message.chat.id
         u = load_user_state(chat_id, owner_id)
 
@@ -7187,17 +7248,55 @@ async def callbacks(cq: CallbackQuery):
             save_user_state(chat_id, owner_id)
             text = "Экипировка:\n" + _equipment_summary(u, viewer_id=owner_id)
             await schedule_edit(cq.message, text=text, reply_markup=kb_equipment(owner_id, u))
-            await safe_answer(cq, msg)
+            await _safe_answer_once(cq, msg)
         else:
             inv_candidates, hand_candidate = _candidate_items_for_slot(u, slot, owner_id)
             text = f"Выбери предмет для слота «{slot_display_name(slot)}»:"
             await schedule_edit(
                 cq.message,
                 text=text,
-                reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate)
+                reply_markup=kb_pick_for_slot(owner_id, u, slot, page, inv_candidates, hand_candidate),
             )
-            await safe_answer(cq, "Не получилось", show_alert=True)
+            await _safe_answer_once(cq, "Не получилось", show_alert=True)
         return
+
+    # --- ВЫБОР ЭКИПИРОВКИ ДЛЯ УЛУЧШЕНИЯ (перенос из слота в руку) ---
+    # u:{owner_id}:up:choose:{slot}
+    m = re.match(r"^u:(\d+):up:choose:([a-z0-9_]+)$", cq.data)
+    if m:
+        owner_id2 = int(m.group(1))
+        slot_name = m.group(2)
+        logging.info("CB match: up:choose slot=%s for owner=%s", slot_name, owner_id2)
+
+        if cq.from_user.id != owner_id2:
+            await _safe_answer_once(cq, "Эта панель не твоя", show_alert=True)
+            return
+
+        chat_id = cq.message.chat.id
+        u2 = load_user_state(chat_id, owner_id2)
+
+        if u2.item and getattr(u2.item, "alive", True):
+            await _safe_answer_once(cq, "Сначала сохраните или удалите предмет в руке", show_alert=True)
+            return
+
+        it = (u2.equipment or {}).get(slot_name)
+        if not it:
+            await _safe_answer_once(cq, "В слоте нет предмета", show_alert=True)
+            return
+
+        u2.equipment[slot_name] = None
+        u2.item = it
+        save_user_state(chat_id, owner_id2)
+
+        name2 = display_name(chat_id, owner_id2, cq.from_user.full_name)
+        await schedule_edit(
+            cq.message,
+            text=panel_text(name2, u2, best_text=fmt_best(chat_id, owner_id2), owner_id=owner_id2),
+            reply_markup=kb_main(owner_id2, u2),
+        )
+        await _safe_answer_once(cq, f"Выбран предмет для усиления: {item_label(it)}")
+        return
+
 
     # дальше идут твои существующие ветки: CLASS / ringup / back / choose / getnew / inv / chest / gear / up ...
 
@@ -8132,6 +8231,10 @@ async def callbacks(cq: CallbackQuery):
     # ⬇️ вот эта часть должна быть ВНУТРИ функции, а не на уровне файла
     if action == "gear":
         gear_sub = (mode or "")  # "open" | "wear" | "unequip" | "noop"
+        if gear_sub == "noop":
+            await safe_answer(cq, "—")
+            return
+
         if gear_sub == "open":
             await schedule_edit(
                 cq.message,
@@ -8195,12 +8298,52 @@ async def callbacks(cq: CallbackQuery):
                 u.busy = False
             return
 
+    # --- Выбор экипировки для улучшения: перенос предмета из слота «в руку» ---
+    # u:{owner_id}:up:choose:{slot}
+    m = re.match(r"^u:(\d+):up:choose:([a-z0-9_]+)$", cq.data)
+    if m:
+        owner_id2 = int(m.group(1))
+        slot_name = m.group(2)
+        logging.info("CB match: up:choose slot=%s for owner=%s", slot_name, owner_id2)
 
-        if gear_sub == "noop":
-            await safe_answer(cq, "—")
+        if cq.from_user.id != owner_id2:
+            await _safe_answer_once(cq, "Эта панель не твоя", show_alert=True)
             return
 
+        chat_id = cq.message.chat.id
+        u2 = load_user_state(chat_id, owner_id2)
+
+        # защитим от занятых рук
+        if u2.item and getattr(u2.item, "alive", True):
+            await _safe_answer_once(cq, "Сначала сохраните или удалите предмет в руке", show_alert=True)
+            return
+
+        it = (u2.equipment or {}).get(slot_name)
+        if not it:
+            await _safe_answer_once(cq, "В слоте нет предмета", show_alert=True)
+            return
+
+        # переносим предмет из слота в руку (слот очищаем)
+        u2.equipment[slot_name] = None
+        u2.item = it
+        save_user_state(chat_id, owner_id2)
+
+        # возвращаем на основную панель — там уже есть кнопка «Улучшить»
+        name2 = display_name(chat_id, owner_id2, cq.from_user.full_name)
+        await schedule_edit(
+            cq.message,
+            text=panel_text(name2, u2, best_text=fmt_best(chat_id, owner_id2), owner_id=owner_id2),
+            reply_markup=kb_main(owner_id2, u2),
+        )
+        await _safe_answer_once(cq, f"Выбран предмет для усиления: {item_label(it)}")
+        return
+
     if action == "up":
+        logging.info("CB enter: up mode=%r item=%r alive=%r lvl=%s",
+                     mode,
+                     getattr(u.item, "name", None) if u.item else None,
+                     getattr(u.item, "alive", None) if u.item else None,
+                     getattr(u.item, "level", None) if u.item else None)
         if mode not in ("n", "b"):
             mode = "n"
 
@@ -8300,9 +8443,8 @@ async def callbacks(cq: CallbackQuery):
 
                     # уникалка — сразу убираем из руки, чтобы показать основную панель
                     unique_broken = is_unique_item(cur_name)
-                    if unique_broken:
-                        u.item = None
-                        save_user_state(chat_id, owner_id)
+                    u.item = None  # Всегда убираем сломанный предмет
+                    save_user_state(chat_id, owner_id)
 
                     # 🔔 Уведомление о НЕУДАЧЕ:
                     # — всегда для уникальных
@@ -8383,6 +8525,10 @@ async def callbacks(cq: CallbackQuery):
             finally:
                 u.busy = False
         return
+    # --- если ни одна ветка не сработала ---
+    logging.warning("CB fallthrough (no branch matched): %r", cq.data)
+    await _safe_answer_once(cq, "Непонятная кнопка", show_alert=True)
+    return
 
 # ---------- запуск ----------
 # --- утилита: полностью снести команды во всех широких скоупах/языках ---
@@ -8537,11 +8683,58 @@ def ensure_schema():
     finally:
         con.close()
 
+def _migrate_wrong_equipment_slots_once():
+    """
+    Перекладывает предметы из невалидных слотов 'offhand' и 'ring' (без индекса)
+    в руку, если свободна, иначе в инвентарь. Идемпотентно.
+    """
+    import sqlite3, json
+    con = sqlite3.connect(DB_PATH)
+    con.execute("PRAGMA foreign_keys=ON")
+    try:
+        cur = con.cursor()
+        try:
+            cur.execute("SELECT user_id, chat_id, data FROM states")
+        except Exception:
+            return
+        rows = cur.fetchall()
+        updated = 0
+        for user_id, chat_id, data in rows:
+            try:
+                st = json.loads(data)
+            except Exception:
+                continue
+            equip = st.get("equipment") or {}
+            moved = False
+            for bad_key in ("offhand", "ring"):
+                it = equip.pop(bad_key, None)
+                if not it:
+                    continue
+                # рука
+                if not st.get("item"):
+                    st["item"] = it
+                else:
+                    inv = st.get("inventory")
+                    if not isinstance(inv, list):
+                        inv = []
+                        st["inventory"] = inv
+                    inv.append(it)
+                moved = True
+            if moved:
+                st["equipment"] = {k: v for k, v in (st.get("equipment") or {}).items() if v}
+                new_data = json.dumps(st, ensure_ascii=False, separators=(",", ":"))
+                cur.execute("REPLACE INTO states(user_id, chat_id, data) VALUES(?, ?, ?)", (user_id, chat_id, new_data))
+                updated += 1
+        if updated:
+            con.commit()
+    finally:
+        con.close()
 
 async def main():
     # гарантируем схему и уникальность никнеймов ДО старта бота
     ensure_schema()
 
+    _migrate_wrong_equipment_slots_once()
     global BOT_SINGLETON
     init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
